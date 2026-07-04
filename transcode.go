@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"os"
@@ -30,6 +31,11 @@ func TempPath(src, tempDir string) string {
 	dir := filepath.Dir(src)
 	if tempDir != "" {
 		dir = tempDir
+		// Different source dirs can hold identical basenames; disambiguate
+		// with a hash of the full source path so temp files never collide.
+		h := fnv.New32a()
+		h.Write([]byte(src))
+		stem = fmt.Sprintf("%s.%08x", stem, h.Sum32())
 	}
 	return filepath.Join(dir, stem+".tmp.mkv")
 }
@@ -50,6 +56,10 @@ func EncodeAndVerify(src string, enc EncoderConfig, qp int, tempDir string, srcC
 	args := encoderArgs(enc, src, tmp, qp, srcCodec)
 	cmd := exec.Command("ffmpeg", args...)
 	cmd.Stderr = os.Stderr
+	// Own process group: terminal Ctrl+C sends SIGINT to the whole foreground
+	// group, which would abort the in-flight encode. main handles the signal
+	// and lets the current job finish.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if runErr := cmd.Run(); runErr != nil {
 		return "", fmt.Errorf("ffmpeg failed: %w", runErr)
 	}
@@ -102,6 +112,9 @@ func verifyOutput(src, dst string) error {
 	dstDur, err := getDuration(dst)
 	if err != nil {
 		return fmt.Errorf("could not get output duration: %w", err)
+	}
+	if dstDur <= 0 {
+		return fmt.Errorf("output has no readable duration")
 	}
 
 	if srcDur > 0 && math.Abs(dstDur-srcDur)/srcDur > 0.01 {
@@ -187,22 +200,35 @@ func moveFile(src, dst string) error {
 	} else if !isCrossDevice(err) {
 		return err
 	}
+	// Cross-device: copy into a .part sidecar and rename it into place, so
+	// dst — which is the original file when replacing in place — is never
+	// truncated before the copy has fully landed.
+	part := dst + ".part"
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.Create(dst)
+	out, err := os.Create(part)
 	if err != nil {
 		return err
 	}
 	if _, err = io.Copy(out, in); err != nil {
 		out.Close()
-		os.Remove(dst)
+		os.Remove(part)
+		return err
+	}
+	if err = out.Sync(); err != nil {
+		out.Close()
+		os.Remove(part)
 		return err
 	}
 	if err = out.Close(); err != nil {
-		os.Remove(dst)
+		os.Remove(part)
+		return err
+	}
+	if err = os.Rename(part, dst); err != nil {
+		os.Remove(part)
 		return err
 	}
 	return os.Remove(src)

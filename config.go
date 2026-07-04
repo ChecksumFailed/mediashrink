@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -83,12 +84,13 @@ func SaveEncoderConfig(enc EncoderConfig) error {
 }
 
 type FileRecord struct {
-	Path         string `json:"path"`
-	OutputPath   string `json:"output_path,omitempty"`
-	OriginalSize int64  `json:"original_size"`
-	SavedBytes   int64  `json:"saved_bytes"`
-	Codec        string `json:"codec"`
-	Error        string `json:"error,omitempty"`
+	Path            string  `json:"path"`
+	OutputPath      string  `json:"output_path,omitempty"`
+	OriginalSize    int64   `json:"original_size"`
+	SavedBytes      int64   `json:"saved_bytes"`
+	Codec           string  `json:"codec"`
+	DurationSeconds float64 `json:"duration_seconds,omitempty"`
+	Error           string  `json:"error,omitempty"`
 }
 
 type RunRecord struct {
@@ -121,7 +123,7 @@ func LoadToken() string {
 	if err != nil {
 		return ""
 	}
-	return string(data)
+	return strings.TrimSpace(string(data))
 }
 
 func SaveToken(token string) error {
@@ -177,12 +179,14 @@ func PrintHistory() error {
 	// Group consecutive records that share the same non-empty RunID into one
 	// display entry. Old records (RunID=="") each form their own group.
 	type group struct {
-		runID      string
-		timestamp  time.Time
-		files      []FileRecord
-		converted  int
-		failed     int
-		totalSaved int64
+		runID         string
+		timestamp     time.Time
+		files         []FileRecord
+		converted     int
+		failed        int
+		totalSaved    int64
+		totalDuration float64
+		timedFiles    int
 	}
 	var groups []group
 	for _, r := range records {
@@ -192,28 +196,47 @@ func PrintHistory() error {
 			g.converted += r.Converted
 			g.failed += r.Failed
 			g.totalSaved += r.TotalSaved
+			for _, f := range r.Files {
+				if f.DurationSeconds > 0 {
+					g.totalDuration += f.DurationSeconds
+					g.timedFiles++
+				}
+			}
 		} else {
-			groups = append(groups, group{
+			g := group{
 				runID:      r.RunID,
 				timestamp:  r.Timestamp,
 				files:      append([]FileRecord(nil), r.Files...),
 				converted:  r.Converted,
 				failed:     r.Failed,
 				totalSaved: r.TotalSaved,
-			})
+			}
+			for _, f := range r.Files {
+				if f.DurationSeconds > 0 {
+					g.totalDuration += f.DurationSeconds
+					g.timedFiles++
+				}
+			}
+			groups = append(groups, g)
 		}
 	}
 
 	var totalSaved int64
 	var totalConverted, totalFailed int
+	var grandTotalDuration float64
+	var grandTimedFiles int
 	for i, g := range groups {
-		fmt.Printf("Run %d — %s: %d converted, %d failed, %s saved\n",
+		runSummary := fmt.Sprintf("Run %d — %s: %d converted, %d failed, %s saved",
 			i+1,
 			g.timestamp.Local().Format("2006-01-02 15:04"),
 			g.converted,
 			g.failed,
 			formatSize(g.totalSaved),
 		)
+		if g.timedFiles > 0 {
+			runSummary += fmt.Sprintf(", avg %s/file", formatDuration(g.totalDuration/float64(g.timedFiles)))
+		}
+		fmt.Println(runSummary)
 		for _, f := range g.files {
 			if f.Error != "" {
 				fmt.Printf("  ✗  %s\n     error: %s\n", f.Path, f.Error)
@@ -222,16 +245,37 @@ func PrintHistory() error {
 				if out == "" {
 					out = f.Path
 				}
-				fmt.Printf("  ✓  %s → %s (%s saved)\n", f.Path, out, formatSize(f.SavedBytes))
+				if f.DurationSeconds > 0 {
+					fmt.Printf("  ✓  %s → %s (%s saved, %s)\n", f.Path, out, formatSize(f.SavedBytes), formatDuration(f.DurationSeconds))
+				} else {
+					fmt.Printf("  ✓  %s → %s (%s saved)\n", f.Path, out, formatSize(f.SavedBytes))
+				}
 			}
 		}
 		fmt.Println()
 		totalSaved += g.totalSaved
 		totalConverted += g.converted
 		totalFailed += g.failed
+		grandTotalDuration += g.totalDuration
+		grandTimedFiles += g.timedFiles
 	}
 
-	fmt.Printf("Total: %d converted, %d failed, %s saved across %d run(s)\n",
+	summary := fmt.Sprintf("Total: %d converted, %d failed, %s saved across %d run(s)",
 		totalConverted, totalFailed, formatSize(totalSaved), len(groups))
+	if grandTimedFiles > 0 {
+		summary += fmt.Sprintf(", avg %s/file", formatDuration(grandTotalDuration/float64(grandTimedFiles)))
+	}
+	fmt.Println(summary)
 	return nil
+}
+
+func formatDuration(secs float64) string {
+	d := time.Duration(secs * float64(time.Second))
+	h := int(d.Hours())
+	m := int(d.Minutes()) % 60
+	s := int(d.Seconds()) % 60
+	if h > 0 {
+		return fmt.Sprintf("%dh%02dm%02ds", h, m, s)
+	}
+	return fmt.Sprintf("%dm%02ds", m, s)
 }

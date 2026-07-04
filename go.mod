@@ -1,4 +1,4 @@
-module media-convert
+module mediashrink
 
 go 1.26.4
 

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,10 @@ func FindCandidates(root string, minBytes int64, skipHEVC bool) ([]Candidate, er
 		if !videoExts[strings.ToLower(filepath.Ext(path))] {
 			return nil
 		}
+		// Orphaned temp files from an interrupted run are not candidates.
+		if strings.HasSuffix(strings.ToLower(path), ".tmp.mkv") {
+			return nil
+		}
 
 		info, err := d.Info()
 		if err != nil {
@@ -40,10 +45,17 @@ func FindCandidates(root string, minBytes int64, skipHEVC bool) ([]Candidate, er
 		if info.Size() < minBytes {
 			return nil
 		}
+		if skipHEVC && alreadyConverted(path) {
+			return nil
+		}
 
 		codec, err := getVideoCodec(path)
-		if err != nil || codec == "" {
+		if err != nil {
 			fmt.Printf("warning: could not probe %s: %v\n", path, err)
+			return nil
+		}
+		if codec == "" {
+			fmt.Printf("warning: no video stream found in %s\n", path)
 			return nil
 		}
 		if skipHEVC && isHEVC(codec) {
@@ -77,4 +89,14 @@ func getVideoCodec(path string) (string, error) {
 func isHEVC(codec string) bool {
 	codec = strings.ToLower(codec)
 	return codec == "hevc" || codec == "h265"
+}
+
+// alreadyConverted reports whether a <stem>.h265.mkv sidecar from a previous
+// no-replace run exists next to path, meaning the file was already transcoded.
+func alreadyConverted(path string) bool {
+	if strings.HasSuffix(strings.ToLower(path), ".h265.mkv") {
+		return false // path is itself a converted output
+	}
+	_, err := os.Stat(FinalPath(path, false))
+	return err == nil
 }

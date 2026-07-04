@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -105,11 +106,28 @@ func plexClient(insecure bool) *http.Client {
 	}
 }
 
-func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, skipHEVC bool) ([]Candidate, error) {
+func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, skipHEVC bool, library string) ([]Candidate, error) {
 	client := plexClient(insecure)
 	var sections plexSectionList
 	if err := plexFetch(client, baseURL, token, "/library/sections", &sections); err != nil {
 		return nil, fmt.Errorf("fetching plex sections: %w", err)
+	}
+
+	if library != "" {
+		var matched []plexSection
+		for _, section := range sections.Sections {
+			if strings.EqualFold(section.Title, library) {
+				matched = append(matched, section)
+			}
+		}
+		if len(matched) == 0 {
+			var titles []string
+			for _, s := range sections.Sections {
+				titles = append(titles, s.Title)
+			}
+			return nil, fmt.Errorf("no Plex library named %q found (available: %s)", library, strings.Join(titles, ", "))
+		}
+		sections.Sections = matched
 	}
 
 	var candidates []Candidate
@@ -130,20 +148,35 @@ func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, ski
 		}
 
 		for _, video := range items.Videos {
+			// If any version of this item is already HEVC, a previous conversion
+			// (or an existing H.265 copy) covers it — skip the whole item.
+			if skipHEVC && videoHasHEVC(video) {
+				continue
+			}
 			for _, media := range video.Media {
-				if skipHEVC && isHEVC(media.VideoCodec) {
-					continue
-				}
 				for _, part := range media.Parts {
-					if part.Size >= minBytes {
-						candidates = append(candidates, Candidate{Path: part.File, Size: part.Size, Codec: media.VideoCodec})
+					if part.Size < minBytes {
+						continue
 					}
+					if skipHEVC && alreadyConverted(part.File) {
+						continue
+					}
+					candidates = append(candidates, Candidate{Path: part.File, Size: part.Size, Codec: media.VideoCodec})
 				}
 			}
 		}
 	}
 
 	return candidates, nil
+}
+
+func videoHasHEVC(video plexVideo) bool {
+	for _, media := range video.Media {
+		if isHEVC(media.VideoCodec) {
+			return true
+		}
+	}
+	return false
 }
 
 // RefreshPlexDirs tells Plex to re-scan the directories containing the given
@@ -160,7 +193,7 @@ func RefreshPlexDirs(baseURL, token string, insecure bool, filePaths []string) e
 	seen := map[string]bool{}
 	var dirs []string
 	for _, p := range filePaths {
-		d := p[:strings.LastIndex(p, "/")]
+		d := filepath.Dir(p)
 		if !seen[d] {
 			seen[d] = true
 			dirs = append(dirs, d)

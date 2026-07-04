@@ -15,44 +15,44 @@ On first run the encoder is detected automatically and saved to `~/.config/media
 ## Build
 
 ```bash
-go build -buildvcs=false -o media-convert .
+go build -o mediashrink .
 ```
 
 ## Usage
 
 ```bash
 # See what would be converted — no changes made
-./media-convert --dry-run
+./mediashrink --dry-run
 
 # Run for real (prompts for confirmation before starting)
-./media-convert
+./mediashrink
 
 # Replace originals after verified transcode
-./media-convert --replace
+./mediashrink --replace
 
 # Target a single file
-./media-convert --file /mnt/Media/Movies/BigMovie.mkv
+./mediashrink --file /mnt/Media/Movies/BigMovie.mkv
 
 # Lower the size threshold to 10 GB
-./media-convert --min-size 10
+./mediashrink --min-size 10
 
 # Scan a specific directory
-./media-convert --dir /mnt/OtherMedia
+./mediashrink --dir /mnt/OtherMedia
 
 # Use Plex instead of walking the filesystem (much faster for large libraries)
-./media-convert --plex-url http://localhost:32400 --dry-run
+./mediashrink --plex-url http://localhost:32400 --dry-run
 # First run prompts for plex.tv credentials and saves the token automatically.
 # Subsequent runs load the token from ~/.config/media-convert/token.
 
 # Report all large files with codec info — no transcoding
-./media-convert --report --min-size 10
-./media-convert --report-csv report.csv
+./mediashrink --report --min-size 10
+./mediashrink --report-csv report.csv
 
 # Write temp files to local NVMe while output goes to a NAS share
-./media-convert --temp-dir /mnt/nvme/tmp --replace
+./mediashrink --temp-dir /mnt/nvme/tmp --replace
 
 # View transcoding history (shows per-file results and any errors)
-./media-convert --history
+./mediashrink --history
 ```
 
 ## Flags

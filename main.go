@@ -61,6 +61,7 @@ type jobResult struct {
 	originalSize int64
 	codec        string
 	saved        int64
+	duration     time.Duration
 	err          error
 }
 
@@ -68,6 +69,7 @@ type moveJob struct {
 	candidate Candidate
 	tmpPath   string
 	jobNum    int
+	encodeDur time.Duration
 }
 
 func main() {
@@ -75,6 +77,7 @@ func main() {
 	plexURL := flag.String("plex-url", "", "Plex server URL (e.g. http://localhost:32400); skips filesystem scan")
 	plexToken := flag.String("plex-token", "", "Plex API token (required with --plex-url)")
 	plexInsecure := flag.Bool("plex-insecure", false, "skip TLS certificate verification for Plex server")
+	plexLibrary := flag.String("plex-library", "", "only scan this Plex library section (by title); default is all movie/show libraries")
 	minSizeGB := flag.Float64("min-size", 20, "minimum file size in GB to target")
 	report := flag.Bool("report", false, "print a table of all large files (including H.265) and exit")
 	reportCSV := flag.String("report-csv", "", "write report to a CSV file instead of (or in addition to) stdout")
@@ -158,6 +161,9 @@ func main() {
 			flagErrs = append(flagErrs, fmt.Sprintf("--plex-url %q is not a valid URL", *plexURL))
 		}
 	}
+	if *plexLibrary != "" && *plexURL == "" {
+		flagErrs = append(flagErrs, "--plex-library requires --plex-url")
+	}
 	if enc.Type == "vaapi" {
 		if _, err := os.Stat(enc.Device); err != nil {
 			flagErrs = append(flagErrs, fmt.Sprintf("VAAPI device %q: %v", enc.Device, err))
@@ -213,16 +219,24 @@ func main() {
 			fmt.Println("File is already H.265 — nothing to do.")
 			return
 		}
+		if alreadyConverted(*fileFlag) {
+			fmt.Printf("Already converted — %s exists. Delete it to re-convert.\n", FinalPath(*fileFlag, false))
+			return
+		}
 		candidates = []Candidate{{Path: *fileFlag, Size: info.Size(), Codec: codec}}
 	} else {
 		minBytes := int64(*minSizeGB * 1024 * 1024 * 1024)
 		skipHEVC := !(*report || *reportCSV != "")
 		var err error
 		if *plexURL != "" {
-			fmt.Printf("Querying Plex at %s for video files >= %.0f GB...\n", *plexURL, *minSizeGB)
-			candidates, err = FindCandidatesFromPlex(*plexURL, *plexToken, minBytes, *plexInsecure, skipHEVC)
+			if *plexLibrary != "" {
+				fmt.Printf("Querying Plex at %s for video files >= %g GB in library %q...\n", *plexURL, *minSizeGB, *plexLibrary)
+			} else {
+				fmt.Printf("Querying Plex at %s for video files >= %g GB...\n", *plexURL, *minSizeGB)
+			}
+			candidates, err = FindCandidatesFromPlex(*plexURL, *plexToken, minBytes, *plexInsecure, skipHEVC, *plexLibrary)
 		} else {
-			fmt.Printf("Scanning %s for video files >= %.0f GB...\n", *dir, *minSizeGB)
+			fmt.Printf("Scanning %s for video files >= %g GB...\n", *dir, *minSizeGB)
 			candidates, err = FindCandidates(*dir, minBytes, skipHEVC)
 		}
 		if err != nil {
@@ -244,11 +258,39 @@ func main() {
 		return
 	}
 
+	// Split into GPU (VAAPI hw-decode) and CPU (software-encode) tracks.
+	// For non-VAAPI encoders everything goes through a single GPU queue.
+	var gpuCandidates, cpuCandidates []Candidate
+	if enc.Type == "vaapi" {
+		for _, c := range candidates {
+			if vaapiHWDecodeSupported(c.Codec) {
+				gpuCandidates = append(gpuCandidates, c)
+			} else {
+				cpuCandidates = append(cpuCandidates, c)
+			}
+		}
+	} else {
+		gpuCandidates = candidates
+	}
+
 	total := len(candidates)
-	fmt.Printf("\nFound %d candidate(s):\n", total)
+	showTrack := len(gpuCandidates) > 0 && len(cpuCandidates) > 0
+	if showTrack {
+		fmt.Printf("\nFound %d candidate(s) — %d GPU (VAAPI), %d CPU (software):\n", total, len(gpuCandidates), len(cpuCandidates))
+	} else {
+		fmt.Printf("\nFound %d candidate(s):\n", total)
+	}
 	var totalBytes int64
 	for i, c := range candidates {
-		fmt.Printf("  %d. [%s] %s\n", i+1, formatSize(c.Size), c.Path)
+		if showTrack {
+			track := "GPU"
+			if !vaapiHWDecodeSupported(c.Codec) {
+				track = "SW "
+			}
+			fmt.Printf("  %d. [%s][%s] %s  %s\n", i+1, track, formatSize(c.Size), c.Codec, c.Path)
+		} else {
+			fmt.Printf("  %d. [%s] %s\n", i+1, formatSize(c.Size), c.Path)
+		}
 		totalBytes += c.Size
 	}
 	if total > 1 {
@@ -293,47 +335,55 @@ func main() {
 
 	runID := time.Now().Format(time.RFC3339)
 
-	workCh := make(chan Candidate, total)
-	for _, c := range candidates {
-		workCh <- c
+	// Single queue: GPU and CPU jobs run sequentially to avoid hammering the CPU
+	// while VAAPI is also active.
+	allCh := make(chan Candidate, total)
+	for _, c := range gpuCandidates {
+		allCh <- c
 	}
-	close(workCh)
+	for _, c := range cpuCandidates {
+		allCh <- c
+	}
+	close(allCh)
 
 	moveCh := make(chan moveJob, total)
 	resultCh := make(chan jobResult, total)
 	var counter atomic.Int32
 	var encodeWg sync.WaitGroup
 
+	runWorker := func(ch <-chan Candidate) {
+		defer encodeWg.Done()
+		for c := range ch {
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+
+			pause.waitIfPaused()
+
+			select {
+			case <-stopCh:
+				return
+			default:
+			}
+
+			n := int(counter.Add(1))
+			fmt.Printf("[%d/%d] Encoding: %s\n", n, total, c.Path)
+			start := time.Now()
+			tmpPath, err := EncodeAndVerify(c.Path, enc, *qp, *tempDir, c.Codec)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "[%d/%d] FAILED: %s: %v\n", n, total, c.Path, err)
+				resultCh <- jobResult{path: c.Path, originalSize: c.Size, codec: c.Codec, err: err}
+				continue
+			}
+			moveCh <- moveJob{candidate: c, tmpPath: tmpPath, jobNum: n, encodeDur: time.Since(start)}
+		}
+	}
+
 	for j := 0; j < *jobs; j++ {
 		encodeWg.Add(1)
-		go func() {
-			defer encodeWg.Done()
-			for c := range workCh {
-				select {
-				case <-stopCh:
-					return
-				default:
-				}
-
-				pause.waitIfPaused()
-
-				select {
-				case <-stopCh:
-					return
-				default:
-				}
-
-				n := int(counter.Add(1))
-				fmt.Printf("[%d/%d] Encoding: %s\n", n, total, c.Path)
-				tmpPath, err := EncodeAndVerify(c.Path, enc, *qp, *tempDir, c.Codec)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "[%d/%d] FAILED: %s: %v\n", n, total, c.Path, err)
-					resultCh <- jobResult{path: c.Path, originalSize: c.Size, codec: c.Codec, err: err}
-					continue
-				}
-				moveCh <- moveJob{candidate: c, tmpPath: tmpPath, jobNum: n}
-			}
-		}()
+		go runWorker(allCh)
 	}
 
 	// Close moveCh once all encode workers are done.
@@ -347,11 +397,12 @@ func main() {
 		for job := range moveCh {
 			c := job.candidate
 			n := job.jobNum
+			moveStart := time.Now()
 			if *tempDir != "" {
 				fmt.Printf("[%d/%d] Moving to destination: %s\n", n, total, c.Path)
 			}
 			saved, err := CommitTemp(c.Path, job.tmpPath, *replace)
-			result := jobResult{path: c.Path, originalSize: c.Size, codec: c.Codec, saved: saved, err: err}
+			result := jobResult{path: c.Path, originalSize: c.Size, codec: c.Codec, saved: saved, duration: job.encodeDur + time.Since(moveStart), err: err}
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[%d/%d] FAILED (move): %s: %v\n", n, total, c.Path, err)
 			} else {
@@ -376,6 +427,7 @@ func main() {
 			converted, failed = 0, 1
 		} else {
 			fr.SavedBytes = r.saved
+			fr.DurationSeconds = r.duration.Seconds()
 			if r.saved > 0 {
 				totalSaved += r.saved
 			}
