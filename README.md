@@ -63,6 +63,7 @@ go build -o mediashrink .
 | `--file` | — | Transcode a single file instead of scanning |
 | `--min-size` | `20` | Size threshold in GB |
 | `--replace` | off | Delete original after successful transcode |
+| `--skip-converted` | on | Skip files already converted (existing `.h265.mkv` sidecar, or an HEVC version in Plex); `--skip-converted=false` to re-convert |
 | `--dry-run` | off | List candidates without transcoding |
 | `--report` | off | Print a table of all large files (including H.265) and exit |
 | `--report-csv` | — | Write report to a CSV file |

@@ -82,6 +82,7 @@ func main() {
 	report := flag.Bool("report", false, "print a table of all large files (including H.265) and exit")
 	reportCSV := flag.String("report-csv", "", "write report to a CSV file instead of (or in addition to) stdout")
 	replace := flag.Bool("replace", false, "delete original after successful transcode (default: keep original alongside .h265.mkv output)")
+	skipConverted := flag.Bool("skip-converted", true, "skip files already converted (existing <stem>.h265.mkv sidecar, or an HEVC version in Plex); set =false to allow re-converting")
 	dryRun := flag.Bool("dry-run", false, "list candidates without transcoding")
 	jobs := flag.Int("jobs", 1, "number of parallel transcode jobs")
 	vaapiDevice := flag.String("vaapi-device", "", "force VAAPI encoder with this device path (overrides saved config)")
@@ -219,14 +220,17 @@ func main() {
 			fmt.Println("File is already H.265 — nothing to do.")
 			return
 		}
-		if alreadyConverted(*fileFlag) {
-			fmt.Printf("Already converted — %s exists. Delete it to re-convert.\n", FinalPath(*fileFlag, false))
+		if *skipConverted && alreadyConverted(*fileFlag) {
+			fmt.Printf("Already converted — %s exists. Delete it or pass --skip-converted=false to re-convert.\n", FinalPath(*fileFlag, false))
 			return
 		}
 		candidates = []Candidate{{Path: *fileFlag, Size: info.Size(), Codec: codec}}
 	} else {
 		minBytes := int64(*minSizeGB * 1024 * 1024 * 1024)
 		skipHEVC := !(*report || *reportCSV != "")
+		// The already-converted check only applies in transcode mode; reports
+		// always list everything.
+		skipConv := skipHEVC && *skipConverted
 		var err error
 		if *plexURL != "" {
 			if *plexLibrary != "" {
@@ -234,10 +238,10 @@ func main() {
 			} else {
 				fmt.Printf("Querying Plex at %s for video files >= %g GB...\n", *plexURL, *minSizeGB)
 			}
-			candidates, err = FindCandidatesFromPlex(*plexURL, *plexToken, minBytes, *plexInsecure, skipHEVC, *plexLibrary)
+			candidates, err = FindCandidatesFromPlex(*plexURL, *plexToken, minBytes, *plexInsecure, skipHEVC, skipConv, *plexLibrary)
 		} else {
 			fmt.Printf("Scanning %s for video files >= %g GB...\n", *dir, *minSizeGB)
-			candidates, err = FindCandidates(*dir, minBytes, skipHEVC)
+			candidates, err = FindCandidates(*dir, minBytes, skipHEVC, skipConv)
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "scan error: %v\n", err)

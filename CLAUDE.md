@@ -44,8 +44,8 @@ go build -o mediashrink .
 
 Four source files, one external dependency (`golang.org/x/term`):
 
-- **`scan.go`** — `FindCandidates(root, minBytes, skipHEVC)`: walks the given directory recursively, filters by file size and video extension, then runs `ffprobe` to get the codec. Skips HEVC files when `skipHEVC=true` (transcode mode); includes them when `skipHEVC=false` (report mode).
-- **`plex.go`** — `FindCandidatesFromPlex(baseURL, token, minBytes, insecure, skipHEVC, library)`: queries the Plex API for movie and TV libraries, returns candidates using Plex's indexed codec/size data (no ffprobe needed). `library` (from `--plex-library`) restricts the scan to one section by title (case-insensitive); empty scans all. `PlexLogin()` prompts for plex.tv credentials and exchanges them for an auth token. `--plex-insecure` skips TLS cert verification.
+- **`scan.go`** — `FindCandidates(root, minBytes, skipHEVC, skipConverted)`: walks the given directory recursively, filters by file size and video extension, then runs `ffprobe` to get the codec. Skips HEVC files when `skipHEVC=true` (transcode mode); includes them when `skipHEVC=false` (report mode). `skipConverted` skips files with an existing `.h265.mkv` sidecar.
+- **`plex.go`** — `FindCandidatesFromPlex(baseURL, token, minBytes, insecure, skipHEVC, skipConverted, library)`: queries the Plex API for movie and TV libraries, returns candidates using Plex's indexed codec/size data (no ffprobe needed). `library` (from `--plex-library`) restricts the scan to one section by title (case-insensitive); empty scans all. `PlexLogin()` prompts for plex.tv credentials and exchanges them for an auth token. `--plex-insecure` skips TLS cert verification.
 - **`transcode.go`** — `Transcode(src, vaapiDevice, qp, replace)`: runs `ffmpeg` with `hevc_vaapi`, writes to a `.tmp.mkv` sidecar, verifies codec and duration via `ffprobe` (must be within 1% of source). When `replace=true`, atomically renames to `<stem>.mkv` and removes the original. When `replace=false` (default), writes to `<stem>.h265.mkv` and keeps the original. On any failure the temp file is cleaned up.
 - **`main.go`** — parses flags, prints candidate list with sizes, prompts for confirmation, runs a worker pool (`--jobs`) fed from a queue channel so pause/stop checks happen between jobs. Prints per-file results and a final summary. `writeReport` handles `--report` / `--report-csv` output.
 - **`config.go`** — manages `~/.config/media-convert/`: `LoadToken`/`SaveToken` for the Plex auth token, `LoadEncoderConfig`/`SaveEncoderConfig`/`DetectEncoder` for GPU encoder detection and persistence, `AppendRun`/`PrintHistory` for the JSON Lines history log.
@@ -58,7 +58,7 @@ Four source files, one external dependency (`golang.org/x/term`):
 ## Key Behaviours
 
 - Files already encoded as `hevc`/`h265` are skipped during scan.
-- Files with an existing `<stem>.h265.mkv` sidecar (from a previous no-`--replace` run) are skipped in transcode mode; in Plex mode, items that already have any HEVC version are skipped too. Report mode still lists them.
+- Files with an existing `<stem>.h265.mkv` sidecar (from a previous no-`--replace` run) are skipped in transcode mode; in Plex mode, items that already have any HEVC version are skipped too. Report mode still lists them. Controlled by `--skip-converted` (default true); pass `--skip-converted=false` to re-convert.
 - Output is always `.mkv` regardless of input container.
 - `--qp` (default 24) controls H.265 quality; lower = better quality + larger file.
 - VAAPI device defaults to `/dev/dri/renderD128`; override with `--vaapi-device`.

@@ -106,7 +106,7 @@ func plexClient(insecure bool) *http.Client {
 	}
 }
 
-func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, skipHEVC bool, library string) ([]Candidate, error) {
+func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, skipHEVC, skipConverted bool, library string) ([]Candidate, error) {
 	client := plexClient(insecure)
 	var sections plexSectionList
 	if err := plexFetch(client, baseURL, token, "/library/sections", &sections); err != nil {
@@ -150,15 +150,18 @@ func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, ski
 		for _, video := range items.Videos {
 			// If any version of this item is already HEVC, a previous conversion
 			// (or an existing H.265 copy) covers it — skip the whole item.
-			if skipHEVC && videoHasHEVC(video) {
+			if skipConverted && videoHasHEVC(video) {
 				continue
 			}
 			for _, media := range video.Media {
+				if skipHEVC && isHEVC(media.VideoCodec) {
+					continue
+				}
 				for _, part := range media.Parts {
 					if part.Size < minBytes {
 						continue
 					}
-					if skipHEVC && alreadyConverted(part.File) {
+					if skipConverted && alreadyConverted(part.File) {
 						continue
 					}
 					candidates = append(candidates, Candidate{Path: part.File, Size: part.Size, Codec: media.VideoCodec})

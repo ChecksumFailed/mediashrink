@@ -20,7 +20,7 @@ type Candidate struct {
 	Codec string
 }
 
-func FindCandidates(root string, minBytes int64, skipHEVC bool) ([]Candidate, error) {
+func FindCandidates(root string, minBytes int64, skipHEVC, skipConverted bool) ([]Candidate, error) {
 	var candidates []Candidate
 
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -45,7 +45,7 @@ func FindCandidates(root string, minBytes int64, skipHEVC bool) ([]Candidate, er
 		if info.Size() < minBytes {
 			return nil
 		}
-		if skipHEVC && alreadyConverted(path) {
+		if skipConverted && alreadyConverted(path) {
 			return nil
 		}
 
