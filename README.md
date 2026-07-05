@@ -104,6 +104,10 @@ PID 12345 — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job.
 9. Appends results to `~/.config/media-convert/history.json` for later review (including per-file errors)
 10. If `--plex-url` is set, tells Plex to re-scan the affected directories so it picks up the new files automatically
 
+## Known issues
+
+- **VAAPI HEVC encode can be pathologically slow (<1 fps) on some AMD GPUs when the source has embedded closed captions** (common in US broadcast/streaming TV rips). Mesa's `hevc_vaapi` re-embeds ATSC A53 closed-caption SEI data by default, and on at least RDNA2 this collapses encode speed by ~300x. mediashrink passes `-sei hdr` to disable the CC re-embed (keeping HDR SEI) since CC tracks are already preserved as real subtitle streams.
+
 ## Persistent storage
 
 All state is kept in `~/.config/media-convert/`:

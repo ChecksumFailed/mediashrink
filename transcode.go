@@ -180,6 +180,11 @@ func encoderArgs(enc EncoderConfig, src, dst string, qp int, srcCodec string) []
 				"-c:v", "hevc_vaapi",
 				"-rc_mode", "CQP",
 				"-qp", strconv.Itoa(qp),
+				// Mesa's hevc_vaapi re-embeds source A53 closed-caption SEI
+				// messages by default, which on RDNA2 collapses encode speed
+				// from ~400fps to ~0.7fps. CC tracks are already preserved as
+				// real subtitle streams, so drop a53_cc but keep HDR SEI.
+				"-sei", "hdr",
 			}, tail...)
 		}
 		// Fallback: libx265 software encode. AMD Mesa's hwupload/VPP path for
