@@ -58,7 +58,7 @@ Five source files, one external dependency (`golang.org/x/term`):
 - **SIGUSR1** — toggles pause between jobs (current job finishes, next job waits). The PID is printed at startup. Resume with a second `kill -USR1 <pid>`.
 - **Ctrl+C (SIGINT)** — two-stage stop (`handleStopSignals` in `main.go`): the first SIGINT is a graceful stop (current job(s) finish, no new jobs start, summary is printed); a second signal aborts the in-flight encode by cancelling the encode context. Abort sends SIGTERM to ffmpeg's process group, then SIGKILL of the group after `abortGracePeriod` (5s) if it has not exited; the partial `.tmp.mkv` is removed and the summary is printed. An abort landing during verification also discards the temp file.
 - **SIGTERM** — aborts immediately (no graceful stage).
-- After the abort, `signal.Stop(sigCh)` restores the default disposition, so a third SIGINT/SIGTERM terminates mediashrink itself (interactive Ctrl+C force-kills it).
+- A subsequent SIGINT/SIGTERM after the abort stage gets the default disposition (interactive Ctrl+C force-terminates mediashrink).
 - ffmpeg and ffprobe run with `Setpgid` (own process group), so a terminal Ctrl+C never kills them directly. Limitation: `kill -9` / OOM of mediashrink itself can still leave an in-flight ffmpeg running, because ffmpeg is in its own process group.
 
 ## Key Behaviours

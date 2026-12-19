@@ -366,6 +366,12 @@ func main() {
 	// Ctrl+C (SIGINT): the first signal finishes current job(s) then exits;
 	// a second signal aborts the in-flight encode. SIGTERM aborts immediately.
 	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopQueue := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+		})
+	}
 	encodeCtx, cancelEncode := context.WithCancel(context.Background())
 	defer cancelEncode()
 	sigCh := make(chan os.Signal, 2)
@@ -374,15 +380,16 @@ func main() {
 		handleStopSignals(sigCh,
 			func() {
 				fmt.Println("\nStopping after current job(s) finish — signal again to abort immediately.")
-				close(stopCh)
+				stopQueue()
 			},
 			func() {
 				fmt.Println("\nAborting in-flight job(s)...")
+				stopQueue()
 				cancelEncode()
 			},
 		)
-		// Restore the default disposition so a third SIGINT/SIGTERM kills
-		// mediashrink instead of landing in an unread channel.
+		// Restore the default disposition so a subsequent SIGINT/SIGTERM after
+		// abort kills mediashrink instead of landing in an unread channel.
 		signal.Stop(sigCh)
 	}()
 

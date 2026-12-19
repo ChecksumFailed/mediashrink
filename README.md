@@ -96,7 +96,7 @@ PID 12345 — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job (ag
 | `Ctrl+C` (first) | Graceful stop: finish current job(s), start no new jobs, print summary, exit |
 | `Ctrl+C` (second) | Abort: SIGTERM to ffmpeg's process group, SIGKILL of the group after 5s if it has not exited; partial temp file removed, summary printed |
 | `kill -TERM <pid>` | Abort immediately (no graceful stage) — same effect as the second Ctrl+C |
-| Third `Ctrl+C` / SIGTERM | Default disposition is restored after the abort, so the signal terminates mediashrink itself (interactive Ctrl+C force-kills it) |
+| Subsequent `Ctrl+C` / SIGTERM | Default disposition is restored after the abort stage, so a subsequent signal force-terminates mediashrink itself |
 
 ffmpeg and ffprobe run in their own process groups, so a terminal Ctrl+C never kills them directly — mediashrink decides when they stop. The flip side: if mediashrink itself is killed with `kill -9` or by the OOM killer, it cannot clean up, and an in-flight ffmpeg can keep running in its own process group.
 

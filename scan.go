@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 var videoExts = map[string]bool{
@@ -90,8 +89,6 @@ func getVideoCodec(ctx context.Context, path string) (string, error) {
 		"-of", "default=noprint_wrappers=1:nokey=1",
 		path,
 	)
-	// Own process group so a terminal SIGINT cannot kill the probe.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
