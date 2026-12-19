@@ -86,7 +86,7 @@ go build -o mediashrink .
 The PID is printed when transcoding begins:
 
 ```
-PID 12345 — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job.
+PID 12345 — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job (again to abort).
 ```
 
 | Action | Effect |
@@ -94,6 +94,7 @@ PID 12345 — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job.
 | `kill -USR1 <pid>` | Pause after current job finishes |
 | `kill -USR1 <pid>` (again) | Resume |
 | `Ctrl+C` | Finish current job(s), then exit |
+| `Ctrl+C` (second time) | Abort the in-flight encode immediately and discard its temp file |
 
 ## How it works
 

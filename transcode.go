@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func FinalPath(src string, replace bool) string {
@@ -48,8 +50,8 @@ type MediaProbe struct {
 	HasMovText bool
 }
 
-func probeMedia(path string) (MediaProbe, error) {
-	out, err := exec.Command("ffprobe",
+func probeMedia(ctx context.Context, path string) (MediaProbe, error) {
+	out, err := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-show_entries", "stream=codec_type,codec_name,pix_fmt,field_order",
 		"-of", "json",
@@ -114,8 +116,10 @@ func isInterlaced(fieldOrder string) bool {
 
 // EncodeAndVerify runs ffmpeg and verifies the output, returning the temp file path.
 // The caller is responsible for committing or cleaning up the temp file.
-func EncodeAndVerify(src string, enc EncoderConfig, qp int, tempDir string, srcCodec string, minSavingsPct float64) (tmpPath string, err error) {
-	probe, probeErr := probeMedia(src)
+// Cancelling ctx aborts the encode: ffmpeg's process group receives SIGTERM and
+// the partial temp file is removed.
+func EncodeAndVerify(ctx context.Context, src string, enc EncoderConfig, qp int, tempDir string, srcCodec string, minSavingsPct float64) (tmpPath string, err error) {
+	probe, probeErr := probeMedia(ctx, src)
 	if probeErr != nil {
 		return "", fmt.Errorf("probing source: %w", probeErr)
 	}
@@ -133,13 +137,21 @@ func EncodeAndVerify(src string, enc EncoderConfig, qp int, tempDir string, srcC
 	}()
 
 	args := encoderArgs(enc, src, tmp, qp, probe)
-	cmd := exec.Command("ffmpeg", args...)
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	cmd.Stderr = os.Stderr
 	// Own process group: terminal Ctrl+C sends SIGINT to the whole foreground
 	// group, which would abort the in-flight encode. main handles the signal
-	// and lets the current job finish.
+	// and lets the current job finish. On abort (ctx cancelled) the whole
+	// group is terminated instead, so ffmpeg can never be orphaned.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	}
+	cmd.WaitDelay = 5 * time.Second
 	if runErr := cmd.Run(); runErr != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("ffmpeg aborted: %w", ctx.Err())
+		}
 		return "", fmt.Errorf("ffmpeg failed: %w", runErr)
 	}
 
