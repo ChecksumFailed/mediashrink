@@ -66,11 +66,15 @@ func (p *pauseState) toggle() {
 	}
 }
 
-// handleStopSignals gives the user a two-stage stop: the first signal requests
-// a graceful stop (no new jobs start, the current job finishes); a second
-// signal aborts the in-flight encode.
+// handleStopSignals gives the user a two-stage stop for SIGINT: the first
+// Ctrl+C requests a graceful stop (no new jobs start, the current job
+// finishes); a second signal aborts the in-flight encode. SIGTERM skips the
+// graceful stage and aborts immediately.
 func handleStopSignals(sigCh <-chan os.Signal, onGraceful, onAbort func()) {
-	<-sigCh
+	if <-sigCh == syscall.SIGTERM {
+		onAbort()
+		return
+	}
 	onGraceful()
 	<-sigCh
 	onAbort()
@@ -246,7 +250,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-		codec, err := getVideoCodec(*fileFlag)
+		codec, err := getVideoCodec(context.Background(), *fileFlag)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "could not probe file: %v\n", err)
 			os.Exit(1)
@@ -359,23 +363,28 @@ func main() {
 
 	pause := newPauseState()
 
-	// Ctrl+C / SIGTERM: the first signal finishes current job(s) then exits;
-	// a second signal aborts the in-flight encode immediately.
+	// Ctrl+C (SIGINT): the first signal finishes current job(s) then exits;
+	// a second signal aborts the in-flight encode. SIGTERM aborts immediately.
 	stopCh := make(chan struct{})
 	encodeCtx, cancelEncode := context.WithCancel(context.Background())
 	defer cancelEncode()
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go handleStopSignals(sigCh,
-		func() {
-			fmt.Println("\nStopping after current job(s) finish — signal again to abort immediately.")
-			close(stopCh)
-		},
-		func() {
-			fmt.Println("\nAborting in-flight job(s)...")
-			cancelEncode()
-		},
-	)
+	go func() {
+		handleStopSignals(sigCh,
+			func() {
+				fmt.Println("\nStopping after current job(s) finish — signal again to abort immediately.")
+				close(stopCh)
+			},
+			func() {
+				fmt.Println("\nAborting in-flight job(s)...")
+				cancelEncode()
+			},
+		)
+		// Restore the default disposition so a third SIGINT/SIGTERM kills
+		// mediashrink instead of landing in an unread channel.
+		signal.Stop(sigCh)
+	}()
 
 	// SIGUSR1: toggle pause between jobs.
 	sigUsrCh := make(chan os.Signal, 1)

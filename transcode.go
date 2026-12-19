@@ -50,13 +50,20 @@ type MediaProbe struct {
 	HasMovText bool
 }
 
+// abortGracePeriod is how long ffmpeg's process group gets to exit after
+// SIGTERM on abort before it is SIGKILLed. Tests shorten it.
+var abortGracePeriod = 5 * time.Second
+
 func probeMedia(ctx context.Context, path string) (MediaProbe, error) {
-	out, err := exec.CommandContext(ctx, "ffprobe",
+	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-show_entries", "stream=codec_type,codec_name,pix_fmt,field_order",
 		"-of", "json",
 		path,
-	).Output()
+	)
+	// Own process group so a terminal SIGINT cannot kill the probe.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := cmd.Output()
 	if err != nil {
 		return MediaProbe{}, err
 	}
@@ -116,8 +123,9 @@ func isInterlaced(fieldOrder string) bool {
 
 // EncodeAndVerify runs ffmpeg and verifies the output, returning the temp file path.
 // The caller is responsible for committing or cleaning up the temp file.
-// Cancelling ctx aborts the encode: ffmpeg's process group receives SIGTERM and
-// the partial temp file is removed.
+// Cancelling ctx aborts the encode: ffmpeg's process group receives SIGTERM,
+// then SIGKILL after abortGracePeriod if it has not exited, and the partial
+// temp file is removed. An abort during verification also discards the output.
 func EncodeAndVerify(ctx context.Context, src string, enc EncoderConfig, qp int, tempDir string, srcCodec string, minSavingsPct float64) (tmpPath string, err error) {
 	probe, probeErr := probeMedia(ctx, src)
 	if probeErr != nil {
@@ -137,26 +145,43 @@ func EncodeAndVerify(ctx context.Context, src string, enc EncoderConfig, qp int,
 	}()
 
 	args := encoderArgs(enc, src, tmp, qp, probe)
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	cmd := exec.Command("ffmpeg", args...)
 	cmd.Stderr = os.Stderr
 	// Own process group: terminal Ctrl+C sends SIGINT to the whole foreground
 	// group, which would abort the in-flight encode. main handles the signal
 	// and lets the current job finish. On abort (ctx cancelled) the whole
-	// group is terminated instead, so ffmpeg can never be orphaned.
+	// group is terminated instead: SIGTERM first, then SIGKILL of the group
+	// after abortGracePeriod if it has not exited.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+	if startErr := cmd.Start(); startErr != nil {
+		return "", fmt.Errorf("ffmpeg failed: %w", startErr)
 	}
-	cmd.WaitDelay = 5 * time.Second
-	if runErr := cmd.Run(); runErr != nil {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("ffmpeg aborted: %w", ctx.Err())
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	var waitErr error
+	select {
+	case waitErr = <-waitCh:
+	case <-ctx.Done():
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		select {
+		case waitErr = <-waitCh:
+		case <-time.After(abortGracePeriod):
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			waitErr = <-waitCh
 		}
-		return "", fmt.Errorf("ffmpeg failed: %w", runErr)
+		return "", fmt.Errorf("ffmpeg aborted: %w", ctx.Err())
+	}
+	if waitErr != nil {
+		return "", fmt.Errorf("ffmpeg failed: %w", waitErr)
 	}
 
-	if err = verifyOutput(src, tmp, minSavingsPct); err != nil {
+	if err = verifyOutput(ctx, src, tmp, minSavingsPct); err != nil {
 		return "", fmt.Errorf("verification failed: %w", err)
+	}
+	// An abort that landed during verification must discard the temp file
+	// rather than let the caller commit it.
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("ffmpeg aborted: %w", ctx.Err())
 	}
 
 	return tmp, nil
@@ -200,8 +225,8 @@ func checkSizeSavings(srcSize, dstSize int64, minSavingsPct float64) error {
 	return nil
 }
 
-func verifyOutput(src, dst string, minSavingsPct float64) error {
-	dstCodec, err := getVideoCodec(dst)
+func verifyOutput(ctx context.Context, src, dst string, minSavingsPct float64) error {
+	dstCodec, err := getVideoCodec(ctx, dst)
 	if err != nil {
 		return fmt.Errorf("could not probe output: %w", err)
 	}
@@ -209,11 +234,11 @@ func verifyOutput(src, dst string, minSavingsPct float64) error {
 		return fmt.Errorf("output codec is %q, expected hevc", dstCodec)
 	}
 
-	srcDur, err := getDuration(src)
+	srcDur, err := getDuration(ctx, src)
 	if err != nil {
 		return fmt.Errorf("could not get source duration: %w", err)
 	}
-	dstDur, err := getDuration(dst)
+	dstDur, err := getDuration(ctx, dst)
 	if err != nil {
 		return fmt.Errorf("could not get output duration: %w", err)
 	}
@@ -240,13 +265,16 @@ func verifyOutput(src, dst string, minSavingsPct float64) error {
 	return nil
 }
 
-func getDuration(path string) (float64, error) {
-	out, err := exec.Command("ffprobe",
+func getDuration(ctx context.Context, path string) (float64, error) {
+	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-show_entries", "format=duration",
 		"-of", "default=noprint_wrappers=1:nokey=1",
 		path,
-	).Output()
+	)
+	// Own process group so a terminal SIGINT cannot kill the probe.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := cmd.Output()
 	if err != nil {
 		return 0, err
 	}

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 var videoExts = map[string]bool{
@@ -57,7 +59,7 @@ func FindCandidates(root string, minBytes int64, skipHEVC, skipConverted bool) (
 			return nil
 		}
 
-		codec, err := getVideoCodec(path)
+		codec, err := getVideoCodec(context.Background(), path)
 		if err != nil {
 			fmt.Printf("warning: could not probe %s: %v\n", path, err)
 			return nil
@@ -80,14 +82,17 @@ func FindCandidates(root string, minBytes int64, skipHEVC, skipConverted bool) (
 	return candidates, nil
 }
 
-func getVideoCodec(path string) (string, error) {
-	out, err := exec.Command("ffprobe",
+func getVideoCodec(ctx context.Context, path string) (string, error) {
+	cmd := exec.CommandContext(ctx, "ffprobe",
 		"-v", "error",
 		"-select_streams", "v:0",
 		"-show_entries", "stream=codec_name",
 		"-of", "default=noprint_wrappers=1:nokey=1",
 		path,
-	).Output()
+	)
+	// Own process group so a terminal SIGINT cannot kill the probe.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}

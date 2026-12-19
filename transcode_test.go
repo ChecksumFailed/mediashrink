@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -250,12 +251,10 @@ func stubTool(t *testing.T, dir, name, script string) string {
 	return path
 }
 
-func TestEncodeAndVerifyAbortsOnContextCancel(t *testing.T) {
-	dir := t.TempDir()
-	binDir := filepath.Join(dir, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+// stubFFprobe writes an ffprobe stub reporting an h264 source, an hevc output
+// and matching 100s durations, so verification would pass if it were reached.
+func stubFFprobe(t *testing.T, binDir string) {
+	t.Helper()
 	stubTool(t, binDir, "ffprobe", `#!/bin/sh
 case "$*" in
   *stream=codec_type*) echo '{"streams":[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p","field_order":"progressive"}]}' ;;
@@ -264,13 +263,76 @@ case "$*" in
   *) echo h264 ;;
 esac
 `)
+}
+
+// waitFakeFFmpeg waits until the fake ffmpeg has written partial output to
+// tmpPath and recorded both its own pid and its child's pid, returning both.
+func waitFakeFFmpeg(t *testing.T, tmpPath, pidFile, childPidFile string) (leader, child int) {
+	t.Helper()
+	readPid := func(path string) int {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return 0
+		}
+		p, err := strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil || p <= 0 {
+			return 0
+		}
+		return p
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		leader, child = readPid(pidFile), readPid(childPidFile)
+		if leader > 0 && child > 0 {
+			if _, err := os.Stat(tmpPath); err == nil {
+				return leader, child
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fake ffmpeg never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// assertProcessGone polls until kill(pid, 0) fails, allowing a moment for
+// orphaned children to be reaped by init.
+func assertProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := syscall.Kill(pid, 0); err != nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d still alive after abort", pid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestEncodeAndVerifyAbortsOnContextCancel(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubFFprobe(t, binDir)
 	pidFile := filepath.Join(dir, "ffmpeg.pid")
+	childPidFile := filepath.Join(dir, "child.pid")
+	// Write partial output (the last argument), spawn a child in the same
+	// process group, and record both pids.
 	stubTool(t, binDir, "ffmpeg", `#!/bin/sh
 echo $$ > "$PIDFILE"
-sleep 30
+for out; do :; done
+printf partial > "$out"
+sleep 30 &
+echo $! > "$CHILDPID"
+wait
 `)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("PIDFILE", pidFile)
+	t.Setenv("CHILDPID", childPidFile)
 
 	src := filepath.Join(dir, "Movie.mkv")
 	if err := os.WriteFile(src, make([]byte, 2048), 0o644); err != nil {
@@ -287,36 +349,86 @@ sleep 30
 	}()
 
 	// Wait for the fake ffmpeg to be running before cancelling.
-	var pid int
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		data, err := os.ReadFile(pidFile)
-		if err == nil {
-			if p, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil && p > 0 {
-				pid = p
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("fake ffmpeg never started")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	leader, child := waitFakeFFmpeg(t, TempPath(src, ""), pidFile, childPidFile)
 
 	cancel()
 
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("EncodeAndVerify returned nil error after cancel")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want wrapped context.Canceled", err)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("EncodeAndVerify did not return after context cancel")
 	}
 
-	if err := syscall.Kill(pid, 0); err == nil {
-		t.Errorf("ffmpeg (pid %d) still alive after context cancel", pid)
+	assertProcessGone(t, leader)
+	assertProcessGone(t, child)
+	if _, err := os.Stat(TempPath(src, "")); !os.IsNotExist(err) {
+		t.Errorf("temp file %s was not cleaned up after abort", TempPath(src, ""))
 	}
+}
+
+func TestEncodeAndVerifyEscalatesToSigkillForTermIgnoringFfmpeg(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubFFprobe(t, binDir)
+	pidFile := filepath.Join(dir, "ffmpeg.pid")
+	childPidFile := filepath.Join(dir, "child.pid")
+	// Both the shell and its child ignore SIGTERM (ignored dispositions are
+	// inherited across fork/exec), so only SIGKILL escalation can stop them.
+	stubTool(t, binDir, "ffmpeg", `#!/bin/sh
+trap '' TERM
+echo $$ > "$PIDFILE"
+for out; do :; done
+printf partial > "$out"
+sh -c 'trap "" TERM; sleep 30' &
+echo $! > "$CHILDPID"
+wait
+`)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PIDFILE", pidFile)
+	t.Setenv("CHILDPID", childPidFile)
+
+	saved := abortGracePeriod
+	abortGracePeriod = 300 * time.Millisecond
+	defer func() { abortGracePeriod = saved }()
+
+	src := filepath.Join(dir, "Movie.mkv")
+	if err := os.WriteFile(src, make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := EncodeAndVerify(ctx, src, EncoderConfig{Type: "software"}, 24, "", "h264", 0)
+		done <- err
+	}()
+
+	leader, child := waitFakeFFmpeg(t, TempPath(src, ""), pidFile, childPidFile)
+
+	cancel()
+	start := time.Now()
+	select {
+	case err := <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("EncodeAndVerify took %v to abort, want < 2s", elapsed)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want wrapped context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EncodeAndVerify did not escalate to SIGKILL within 2s")
+	}
+
+	assertProcessGone(t, leader)
+	assertProcessGone(t, child)
 	if _, err := os.Stat(TempPath(src, "")); !os.IsNotExist(err) {
 		t.Errorf("temp file %s was not cleaned up after abort", TempPath(src, ""))
 	}
