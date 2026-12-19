@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/csv"
 	"flag"
 	"fmt"
@@ -63,6 +64,16 @@ func (p *pauseState) toggle() {
 		p.paused = true
 		fmt.Println("\nPausing after current job completes. Send SIGUSR1 again to resume.")
 	}
+}
+
+// handleStopSignals gives the user a two-stage stop: the first signal requests
+// a graceful stop (no new jobs start, the current job finishes); a second
+// signal aborts the in-flight encode.
+func handleStopSignals(sigCh <-chan os.Signal, onGraceful, onAbort func()) {
+	<-sigCh
+	onGraceful()
+	<-sigCh
+	onAbort()
 }
 
 type jobResult struct {
@@ -348,16 +359,23 @@ func main() {
 
 	pause := newPauseState()
 
-	// Ctrl+C: finish current job(s) then exit.
+	// Ctrl+C / SIGTERM: the first signal finishes current job(s) then exits;
+	// a second signal aborts the in-flight encode immediately.
 	stopCh := make(chan struct{})
-	sigIntCh := make(chan os.Signal, 1)
-	signal.Notify(sigIntCh, syscall.SIGINT)
-	go func() {
-		<-sigIntCh
-		fmt.Println("\nStopping after current job(s) finish...")
-		close(stopCh)
-		signal.Stop(sigIntCh)
-	}()
+	encodeCtx, cancelEncode := context.WithCancel(context.Background())
+	defer cancelEncode()
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go handleStopSignals(sigCh,
+		func() {
+			fmt.Println("\nStopping after current job(s) finish — signal again to abort immediately.")
+			close(stopCh)
+		},
+		func() {
+			fmt.Println("\nAborting in-flight job(s)...")
+			cancelEncode()
+		},
+	)
 
 	// SIGUSR1: toggle pause between jobs.
 	sigUsrCh := make(chan os.Signal, 1)
@@ -368,7 +386,7 @@ func main() {
 		}
 	}()
 
-	fmt.Printf("PID %d — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job.\n\n", os.Getpid())
+	fmt.Printf("PID %d — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job (again to abort).\n\n", os.Getpid())
 
 	runID := time.Now().Format(time.RFC3339)
 
@@ -410,7 +428,7 @@ func main() {
 			n := int(counter.Add(1))
 			fmt.Printf("[%d/%d] Encoding: %s\n", n, total, c.Path)
 			start := time.Now()
-			tmpPath, err := EncodeAndVerify(c.Path, enc, *qp, *tempDir, c.Codec, *minSavings)
+			tmpPath, err := EncodeAndVerify(encodeCtx, c.Path, enc, *qp, *tempDir, c.Codec, *minSavings)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[%d/%d] FAILED: %s: %v\n", n, total, c.Path, err)
 				resultCh <- jobResult{path: c.Path, originalSize: c.Size, codec: c.Codec, err: err}

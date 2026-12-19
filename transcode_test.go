@@ -1,10 +1,15 @@
 package main
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestFinalPathAndTempPath(t *testing.T) {
@@ -232,5 +237,87 @@ func TestCheckSizeSavings(t *testing.T) {
 					tc.srcSize, tc.dstSize, tc.minPct, err, tc.wantError)
 			}
 		})
+	}
+}
+
+// stubTool writes an executable shell script to dir and returns its path.
+func stubTool(t *testing.T, dir, name, script string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestEncodeAndVerifyAbortsOnContextCancel(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubTool(t, binDir, "ffprobe", `#!/bin/sh
+case "$*" in
+  *stream=codec_type*) echo '{"streams":[{"codec_type":"video","codec_name":"h264","pix_fmt":"yuv420p","field_order":"progressive"}]}' ;;
+  *stream=codec_name*) echo hevc ;;
+  *format=duration*) echo 100.0 ;;
+  *) echo h264 ;;
+esac
+`)
+	pidFile := filepath.Join(dir, "ffmpeg.pid")
+	stubTool(t, binDir, "ffmpeg", `#!/bin/sh
+echo $$ > "$PIDFILE"
+sleep 30
+`)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PIDFILE", pidFile)
+
+	src := filepath.Join(dir, "Movie.mkv")
+	if err := os.WriteFile(src, make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := EncodeAndVerify(ctx, src, EncoderConfig{Type: "software"}, 24, "", "h264", 0)
+		done <- err
+	}()
+
+	// Wait for the fake ffmpeg to be running before cancelling.
+	var pid int
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(pidFile)
+		if err == nil {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil && p > 0 {
+				pid = p
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fake ffmpeg never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("EncodeAndVerify returned nil error after cancel")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("EncodeAndVerify did not return after context cancel")
+	}
+
+	if err := syscall.Kill(pid, 0); err == nil {
+		t.Errorf("ffmpeg (pid %d) still alive after context cancel", pid)
+	}
+	if _, err := os.Stat(TempPath(src, "")); !os.IsNotExist(err) {
+		t.Errorf("temp file %s was not cleaned up after abort", TempPath(src, ""))
 	}
 }
