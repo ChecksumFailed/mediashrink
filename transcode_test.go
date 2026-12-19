@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -295,7 +296,7 @@ func waitFakeFFmpeg(t *testing.T, tmpPath, pidFile, childPidFile string) (leader
 	}
 }
 
-// assertProcessGone polls until kill(pid, 0) fails, allowing a moment for
+// assertProcessGone polls until kill(pid, 0) fails or state is zombie, allowing a moment for
 // orphaned children to be reaped by init.
 func assertProcessGone(t *testing.T, pid int) {
 	t.Helper()
@@ -303,6 +304,12 @@ func assertProcessGone(t *testing.T, pid int) {
 	for {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return
+		}
+		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
+			fields := strings.Fields(string(data))
+			if len(fields) >= 3 && fields[2] == "Z" {
+				return
+			}
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("process %d still alive after abort", pid)
@@ -382,6 +389,70 @@ func TestEncodeAndVerifyEscalatesToSigkillForTermIgnoringFfmpeg(t *testing.T) {
 	// inherited across fork/exec), so only SIGKILL escalation can stop them.
 	stubTool(t, binDir, "ffmpeg", `#!/bin/sh
 trap '' TERM
+echo $$ > "$PIDFILE"
+for out; do :; done
+printf partial > "$out"
+sh -c 'trap "" TERM; sleep 30' &
+echo $! > "$CHILDPID"
+wait
+`)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PIDFILE", pidFile)
+	t.Setenv("CHILDPID", childPidFile)
+
+	saved := abortGracePeriod
+	abortGracePeriod = 300 * time.Millisecond
+	defer func() { abortGracePeriod = saved }()
+
+	src := filepath.Join(dir, "Movie.mkv")
+	if err := os.WriteFile(src, make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := EncodeAndVerify(ctx, src, EncoderConfig{Type: "software"}, 24, "", "h264", 0)
+		done <- err
+	}()
+
+	leader, child := waitFakeFFmpeg(t, TempPath(src, ""), pidFile, childPidFile)
+
+	cancel()
+	start := time.Now()
+	select {
+	case err := <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("EncodeAndVerify took %v to abort, want < 2s", elapsed)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want wrapped context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EncodeAndVerify did not escalate to SIGKILL within 2s")
+	}
+
+	assertProcessGone(t, leader)
+	assertProcessGone(t, child)
+	if _, err := os.Stat(TempPath(src, "")); !os.IsNotExist(err) {
+		t.Errorf("temp file %s was not cleaned up after abort", TempPath(src, ""))
+	}
+}
+
+func TestEncodeAndVerifySigkillsChildWhenLeaderExitsOnSigterm(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubFFprobe(t, binDir)
+	pidFile := filepath.Join(dir, "ffmpeg.pid")
+	childPidFile := filepath.Join(dir, "child.pid")
+	// The leader exits on SIGTERM, but spawns a child that ignores SIGTERM.
+	// Escalation must still send SIGKILL to the process group after abortGracePeriod.
+	stubTool(t, binDir, "ffmpeg", `#!/bin/sh
 echo $$ > "$PIDFILE"
 for out; do :; done
 printf partial > "$out"

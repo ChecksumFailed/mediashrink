@@ -162,13 +162,41 @@ func EncodeAndVerify(ctx context.Context, src string, enc EncoderConfig, qp int,
 	select {
 	case waitErr = <-waitCh:
 	case <-ctx.Done():
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		// Check if leader already finished to avoid signaling a potentially reused PGID.
 		select {
 		case waitErr = <-waitCh:
-		case <-time.After(abortGracePeriod):
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			waitErr = <-waitCh
+			return "", fmt.Errorf("ffmpeg aborted: %w", ctx.Err())
+		default:
 		}
+
+		pgid := cmd.Process.Pid
+		// Note: A leader exiting concurrently with the first signal leaves a
+		// microsecond-scale window where PID reuse would be required to misdirect.
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+
+		// Wait until the whole process group is gone or abortGracePeriod elapses.
+		deadline := time.Now().Add(abortGracePeriod)
+		groupGone := false
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(-pgid, 0); err != nil {
+				groupGone = true
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		if !groupGone {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			killDeadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(killDeadline) {
+				if err := syscall.Kill(-pgid, 0); err != nil {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
+
+		<-waitCh
 		return "", fmt.Errorf("ffmpeg aborted: %w", ctx.Err())
 	}
 	if waitErr != nil {
@@ -225,8 +253,25 @@ func checkSizeSavings(srcSize, dstSize int64, minSavingsPct float64) error {
 	return nil
 }
 
+func getVideoCodecIsolated(ctx context.Context, path string) (string, error) {
+	cmd := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=codec_name",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		path,
+	)
+	// Own process group so a terminal SIGINT cannot kill the probe.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 func verifyOutput(ctx context.Context, src, dst string, minSavingsPct float64) error {
-	dstCodec, err := getVideoCodec(ctx, dst)
+	dstCodec, err := getVideoCodecIsolated(ctx, dst)
 	if err != nil {
 		return fmt.Errorf("could not probe output: %w", err)
 	}
