@@ -62,9 +62,11 @@ go build -o mediashrink .
 | `--dir` | `/mnt/Media` | Root media directory to scan |
 | `--file` | — | Transcode a single file instead of scanning |
 | `--min-size` | `20` | Size threshold in GB |
+| `--min-savings` | `5` | Minimum percentage size reduction required to keep output (`0` = any smaller output) |
 | `--replace` | off | Delete original after successful transcode |
-| `--skip-converted` | on | Skip files already converted (existing `.h265.mkv` sidecar, or an HEVC version in Plex); `--skip-converted=false` to re-convert |
+| `--skip-converted` | on | Skip files already converted (existing `.h265.mkv` sidecar, or an HEVC version at the same resolution in Plex); `--skip-converted=false` to re-convert |
 | `--dry-run` | off | List candidates without transcoding |
+| `--yes` | off | Skip interactive confirmation prompt (for unattended/scheduled runs) |
 | `--report` | off | Print a table of all large files (including H.265) and exit |
 | `--report-csv` | — | Write report to a CSV file |
 | `--history` | off | Print transcoding history and exit |
@@ -76,6 +78,8 @@ go build -o mediashrink .
 | `--plex-url` | — | Plex server URL — uses Plex API instead of filesystem scan |
 | `--plex-token` | — | Plex API token (prompted and saved automatically if omitted) |
 | `--plex-insecure` | off | Skip TLS certificate verification for Plex server |
+| `--plex-library` | — | Only scan this Plex library section (by title); default scans all movie/show libraries |
+| `--plex-path-map` | — | Map Plex path prefix to local path prefix in `plexPrefix=localPrefix` format (e.g. `/data=/mnt/Media`) |
 
 ## Pause / Stop
 
@@ -94,10 +98,10 @@ PID 12345 — send SIGUSR1 to pause/resume, Ctrl+C to stop after current job.
 ## How it works
 
 1. Discovers candidates via filesystem walk (`--dir`) or Plex API (`--plex-url`)
-2. Filters to files at or above `--min-size` that are not already H.265
-3. Prints the candidate list and total size, then asks for confirmation
-4. Encodes each file to a temp `.tmp.mkv` (in `--temp-dir` if set, otherwise alongside the source)
-5. Verifies the output codec and that the duration matches the source (within 1%)
+2. Filters to files at or above `--min-size` that are not already H.265 or AV1, and sorts largest-first
+3. Prints the candidate list and total size, then asks for confirmation (unless `--yes` is passed)
+4. Probes each source stream for bit depth, interlacing, and `mov_text` subtitles, then encodes to `.tmp.mkv` (preserving 10-bit HDR, deinterlacing interlaced sources, and converting `mov_text` subtitles to `srt`)
+5. Verifies the output codec, duration match (within 1%), and minimum size reduction (`--min-savings`)
 6. Moves the verified temp file to its final destination (cross-device copy+delete if needed)
 7. On success: writes `<stem>.h265.mkv` (or replaces original if `--replace`)
 8. On failure: deletes the temp file, leaves the original untouched

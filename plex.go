@@ -3,12 +3,15 @@ package main
 import (
 	"crypto/tls"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/term"
 )
@@ -37,8 +40,9 @@ type plexVideo struct {
 }
 
 type plexMedia struct {
-	VideoCodec string     `xml:"videoCodec,attr"`
-	Parts      []plexPart `xml:"Part"`
+	VideoCodec      string     `xml:"videoCodec,attr"`
+	VideoResolution string     `xml:"videoResolution,attr"`
+	Parts           []plexPart `xml:"Part"`
 }
 
 type plexPart struct {
@@ -72,7 +76,8 @@ func PlexLogin() (string, error) {
 	req.Header.Set("X-Plex-Product", "media-convert")
 	req.Header.Set("X-Plex-Version", "1.0")
 
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("signing in to plex.tv: %w", err)
 	}
@@ -96,17 +101,71 @@ func PlexLogin() (string, error) {
 }
 
 func plexClient(insecure bool) *http.Client {
-	if !insecure {
-		return http.DefaultClient
-	}
-	return &http.Client{
-		Transport: &http.Transport{
+	c := &http.Client{Timeout: 30 * time.Second}
+	if insecure {
+		c.Transport = &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
+		}
 	}
+	return c
 }
 
-func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, skipHEVC, skipConverted bool, library string) ([]Candidate, error) {
+func parsePathMap(spec string) (string, string, error) {
+	if spec == "" {
+		return "", "", nil
+	}
+	from, to, ok := strings.Cut(spec, "=")
+	if !ok || from == "" || to == "" {
+		return "", "", fmt.Errorf("--plex-path-map must be in plexPrefix=localPrefix format with non-empty prefixes")
+	}
+	return from, to, nil
+}
+
+func trimTrailingSlash(p string) string {
+	trimmed := strings.TrimRight(p, "/")
+	if trimmed == "" && strings.HasPrefix(p, "/") {
+		return "/"
+	}
+	return trimmed
+}
+
+func mapPath(path, fromPrefix, toPrefix string) string {
+	if fromPrefix == "" || toPrefix == "" {
+		return path
+	}
+	from := trimTrailingSlash(fromPrefix)
+	to := trimTrailingSlash(toPrefix)
+	if from == "/" {
+		if path == "/" {
+			return to
+		}
+		if strings.HasPrefix(path, "/") {
+			if to == "/" {
+				return path
+			}
+			return to + path
+		}
+		return path
+	}
+	if path == from {
+		return to
+	}
+	if strings.HasPrefix(path, from+"/") {
+		rest := path[len(from):]
+		if to == "/" {
+			return rest
+		}
+		return to + rest
+	}
+	return path
+}
+
+func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, skipHEVC, skipConverted bool, library, pathMap string) ([]Candidate, error) {
+	plexPrefix, localPrefix, err := parsePathMap(pathMap)
+	if err != nil {
+		return nil, err
+	}
+
 	client := plexClient(insecure)
 	var sections plexSectionList
 	if err := plexFetch(client, baseURL, token, "/library/sections", &sections); err != nil {
@@ -148,23 +207,24 @@ func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, ski
 		}
 
 		for _, video := range items.Videos {
-			// If any version of this item is already HEVC, a previous conversion
-			// (or an existing H.265 copy) covers it — skip the whole item.
-			if skipConverted && videoHasHEVC(video) {
-				continue
-			}
 			for _, media := range video.Media {
-				if skipHEVC && isHEVC(media.VideoCodec) {
+				if skipHEVC && isModernCodec(media.VideoCodec) {
+					continue
+				}
+				// If another version of this item at the same resolution is already HEVC,
+				// a previous conversion (or existing H.265 copy) covers it.
+				if skipConverted && videoHasHEVCForMedia(video, media) {
 					continue
 				}
 				for _, part := range media.Parts {
 					if part.Size < minBytes {
 						continue
 					}
-					if skipConverted && alreadyConverted(part.File) {
+					localPath := mapPath(part.File, plexPrefix, localPrefix)
+					if skipConverted && alreadyConverted(localPath) {
 						continue
 					}
-					candidates = append(candidates, Candidate{Path: part.File, Size: part.Size, Codec: media.VideoCodec})
+					candidates = append(candidates, Candidate{Path: localPath, Size: part.Size, Codec: media.VideoCodec})
 				}
 			}
 		}
@@ -173,18 +233,30 @@ func FindCandidatesFromPlex(baseURL, token string, minBytes int64, insecure, ski
 	return candidates, nil
 }
 
-func videoHasHEVC(video plexVideo) bool {
-	for _, media := range video.Media {
-		if isHEVC(media.VideoCodec) {
-			return true
+func videoHasHEVCForMedia(video plexVideo, target plexMedia) bool {
+	for _, m := range video.Media {
+		if !isHEVC(m.VideoCodec) {
+			continue
 		}
+		if m.VideoResolution != "" && target.VideoResolution != "" {
+			if strings.EqualFold(m.VideoResolution, target.VideoResolution) {
+				return true
+			}
+			continue
+		}
+		return true
 	}
 	return false
 }
 
 // RefreshPlexDirs tells Plex to re-scan the directories containing the given
-// file paths. Each dir is matched to its library section by location prefix.
-func RefreshPlexDirs(baseURL, token string, insecure bool, filePaths []string) error {
+// file paths. Each dir is matched to its library section by longest location prefix.
+func RefreshPlexDirs(baseURL, token string, insecure bool, filePaths []string, pathMap string) error {
+	plexPrefix, localPrefix, err := parsePathMap(pathMap)
+	if err != nil {
+		return err
+	}
+
 	client := plexClient(insecure)
 
 	var sections plexSectionList
@@ -192,28 +264,37 @@ func RefreshPlexDirs(baseURL, token string, insecure bool, filePaths []string) e
 		return fmt.Errorf("fetching sections: %w", err)
 	}
 
-	// Deduplicate directories.
+	// Deduplicate directories (mapped back to Plex server paths if configured).
 	seen := map[string]bool{}
 	var dirs []string
 	for _, p := range filePaths {
-		d := filepath.Dir(p)
+		d := mapPath(filepath.Dir(p), localPrefix, plexPrefix)
 		if !seen[d] {
 			seen[d] = true
 			dirs = append(dirs, d)
 		}
 	}
 
+	var errs []error
 	for _, dir := range dirs {
 		key := ""
+		bestLen := -1
 		for _, s := range sections.Sections {
 			for _, loc := range s.Locations {
-				if strings.HasPrefix(dir, loc.Path) {
-					key = s.Key
-					break
+				locPath := trimTrailingSlash(loc.Path)
+				if locPath == "" {
+					continue
 				}
-			}
-			if key != "" {
-				break
+				matched := false
+				if locPath == "/" {
+					matched = strings.HasPrefix(dir, "/")
+				} else {
+					matched = dir == locPath || strings.HasPrefix(dir, locPath+"/")
+				}
+				if matched && len(locPath) > bestLen {
+					bestLen = len(locPath)
+					key = s.Key
+				}
 			}
 		}
 		if key == "" {
@@ -224,20 +305,28 @@ func RefreshPlexDirs(baseURL, token string, insecure bool, filePaths []string) e
 		endpoint := "/library/sections/" + key + "/refresh?path=" + url.QueryEscape(dir)
 		req, err := http.NewRequest("GET", strings.TrimRight(baseURL, "/")+endpoint, nil)
 		if err != nil {
-			return err
+			fmt.Fprintf(os.Stderr, "  plex refresh error for %s: %v\n", dir, err)
+			errs = append(errs, err)
+			continue
 		}
 		req.Header.Set("X-Plex-Token", token)
 		resp, err := client.Do(req)
 		if err != nil {
-			return fmt.Errorf("refreshing %s: %w", dir, err)
+			refreshErr := fmt.Errorf("refreshing %s: %w", dir, err)
+			fmt.Fprintf(os.Stderr, "  plex refresh error for %s: %v\n", dir, refreshErr)
+			errs = append(errs, refreshErr)
+			continue
 		}
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("plex refresh returned HTTP %d for %s", resp.StatusCode, dir)
+			refreshErr := fmt.Errorf("plex refresh returned HTTP %d for %s", resp.StatusCode, dir)
+			fmt.Fprintf(os.Stderr, "  plex refresh error for %s: %v\n", dir, refreshErr)
+			errs = append(errs, refreshErr)
+			continue
 		}
 		fmt.Printf("  plex: refreshed %s\n", dir)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func plexFetch(client *http.Client, baseURL, token, path string, out interface{}) error {

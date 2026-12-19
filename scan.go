@@ -25,6 +25,10 @@ func FindCandidates(root string, minBytes int64, skipHEVC, skipConverted bool) (
 
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			if path != root {
+				fmt.Fprintf(os.Stderr, "warning: skipping %s: %v\n", path, err)
+				return nil
+			}
 			return err
 		}
 		if d.IsDir() {
@@ -40,6 +44,10 @@ func FindCandidates(root string, minBytes int64, skipHEVC, skipConverted bool) (
 
 		info, err := d.Info()
 		if err != nil {
+			if path != root {
+				fmt.Fprintf(os.Stderr, "warning: skipping %s: %v\n", path, err)
+				return nil
+			}
 			return err
 		}
 		if info.Size() < minBytes {
@@ -58,7 +66,7 @@ func FindCandidates(root string, minBytes int64, skipHEVC, skipConverted bool) (
 			fmt.Printf("warning: no video stream found in %s\n", path)
 			return nil
 		}
-		if skipHEVC && isHEVC(codec) {
+		if skipHEVC && isModernCodec(codec) {
 			return nil
 		}
 
@@ -89,6 +97,11 @@ func getVideoCodec(path string) (string, error) {
 func isHEVC(codec string) bool {
 	codec = strings.ToLower(codec)
 	return codec == "hevc" || codec == "h265"
+}
+
+func isModernCodec(codec string) bool {
+	codec = strings.ToLower(codec)
+	return codec == "hevc" || codec == "h265" || codec == "av1"
 }
 
 // alreadyConverted reports whether a <stem>.h265.mkv sidecar from a previous

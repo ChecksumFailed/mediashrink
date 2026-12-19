@@ -31,22 +31,43 @@ func (e EncoderConfig) Description() string {
 // DetectEncoder scans the system for available hardware encoders and returns
 // the best one found, along with human-readable detection notes.
 func DetectEncoder() (EncoderConfig, []string) {
+	devices, _ := filepath.Glob("/dev/dri/renderD*")
+	return detectEncoderFrom(devices, "/sys/class/drm", func() bool {
+		return exec.Command("nvidia-smi").Run() == nil
+	})
+}
+
+func detectEncoderFrom(devices []string, sysDRMRoot string, hasNvidiaSMI func() bool) (EncoderConfig, []string) {
 	var notes []string
 
-	// VAAPI: AMD and Intel expose DRM render nodes.
-	devices, _ := filepath.Glob("/dev/dri/renderD*")
-	if len(devices) > 0 {
-		enc := EncoderConfig{Type: "vaapi", Device: devices[0]}
-		notes = append(notes, fmt.Sprintf("found VAAPI device: %s", devices[0]))
-		if len(devices) > 1 {
-			notes = append(notes, fmt.Sprintf("  (%d devices total; using first — override with --vaapi-device)", len(devices)))
+	// VAAPI: AMD (0x1002) and Intel (0x8086) expose DRM render nodes.
+	// Skip NVIDIA render nodes (0x10de) so they fall through to NVENC.
+	var vaapiDevices []string
+	for _, dev := range devices {
+		vendorPath := filepath.Join(sysDRMRoot, filepath.Base(dev), "device", "vendor")
+		data, err := os.ReadFile(vendorPath)
+		if err == nil {
+			vendor := strings.ToLower(strings.TrimSpace(string(data)))
+			if vendor == "0x10de" {
+				notes = append(notes, fmt.Sprintf("skipping NVIDIA render device %s (vendor %s)", dev, vendor))
+				continue
+			}
+		}
+		vaapiDevices = append(vaapiDevices, dev)
+	}
+
+	if len(vaapiDevices) > 0 {
+		enc := EncoderConfig{Type: "vaapi", Device: vaapiDevices[0]}
+		notes = append(notes, fmt.Sprintf("found VAAPI device: %s", vaapiDevices[0]))
+		if len(vaapiDevices) > 1 {
+			notes = append(notes, fmt.Sprintf("  (%d devices total; using first — override with --vaapi-device)", len(vaapiDevices)))
 		}
 		return enc, notes
 	}
 	notes = append(notes, "no VAAPI devices found under /dev/dri/")
 
 	// NVENC: NVIDIA exposes /dev/nvidia* and nvidia-smi.
-	if err := exec.Command("nvidia-smi").Run(); err == nil {
+	if hasNvidiaSMI() {
 		notes = append(notes, "found NVIDIA GPU via nvidia-smi")
 		return EncoderConfig{Type: "nvenc"}, notes
 	}

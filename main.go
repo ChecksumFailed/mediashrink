@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,16 +28,25 @@ func newPauseState() *pauseState {
 	return &pauseState{ch: make(chan struct{})}
 }
 
-func (p *pauseState) waitIfPaused() {
+func (p *pauseState) waitIfPaused(stopCh <-chan struct{}) bool {
 	for {
+		select {
+		case <-stopCh:
+			return false
+		default:
+		}
 		p.mu.Lock()
 		if !p.paused {
 			p.mu.Unlock()
-			return
+			return true
 		}
 		ch := p.ch
 		p.mu.Unlock()
-		<-ch
+		select {
+		case <-ch:
+		case <-stopCh:
+			return false
+		}
 	}
 }
 
@@ -78,12 +88,15 @@ func main() {
 	plexToken := flag.String("plex-token", "", "Plex API token (required with --plex-url)")
 	plexInsecure := flag.Bool("plex-insecure", false, "skip TLS certificate verification for Plex server")
 	plexLibrary := flag.String("plex-library", "", "only scan this Plex library section (by title); default is all movie/show libraries")
+	plexPathMap := flag.String("plex-path-map", "", "map Plex path prefix to local path prefix in plexPrefix=localPrefix format (e.g. /data=/mnt/Media)")
 	minSizeGB := flag.Float64("min-size", 20, "minimum file size in GB to target")
+	minSavings := flag.Float64("min-savings", 5, "minimum percentage size reduction required to keep transcoded output (0 to allow any smaller output)")
 	report := flag.Bool("report", false, "print a table of all large files (including H.265) and exit")
 	reportCSV := flag.String("report-csv", "", "write report to a CSV file instead of (or in addition to) stdout")
 	replace := flag.Bool("replace", false, "delete original after successful transcode (default: keep original alongside .h265.mkv output)")
 	skipConverted := flag.Bool("skip-converted", true, "skip files already converted (existing <stem>.h265.mkv sidecar, or an HEVC version in Plex); set =false to allow re-converting")
 	dryRun := flag.Bool("dry-run", false, "list candidates without transcoding")
+	yes := flag.Bool("yes", false, "skip confirmation prompt and proceed with transcoding")
 	jobs := flag.Int("jobs", 1, "number of parallel transcode jobs")
 	vaapiDevice := flag.String("vaapi-device", "", "force VAAPI encoder with this device path (overrides saved config)")
 	detectGPU := flag.Bool("detect-gpu", false, "scan for GPU encoders, save result, and exit")
@@ -145,6 +158,9 @@ func main() {
 	if *minSizeGB <= 0 {
 		flagErrs = append(flagErrs, "--min-size must be greater than 0")
 	}
+	if *minSavings < 0 || *minSavings >= 100 {
+		flagErrs = append(flagErrs, "--min-savings must be >= 0 and < 100")
+	}
 	if *fileFlag == "" && *plexURL == "" {
 		if _, err := os.Stat(*dir); err != nil {
 			flagErrs = append(flagErrs, fmt.Sprintf("--dir %q: %v", *dir, err))
@@ -164,6 +180,14 @@ func main() {
 	}
 	if *plexLibrary != "" && *plexURL == "" {
 		flagErrs = append(flagErrs, "--plex-library requires --plex-url")
+	}
+	if *plexPathMap != "" {
+		if *plexURL == "" {
+			flagErrs = append(flagErrs, "--plex-path-map requires --plex-url")
+		}
+		if _, _, err := parsePathMap(*plexPathMap); err != nil {
+			flagErrs = append(flagErrs, err.Error())
+		}
 	}
 	if enc.Type == "vaapi" {
 		if _, err := os.Stat(enc.Device); err != nil {
@@ -216,8 +240,8 @@ func main() {
 			fmt.Fprintf(os.Stderr, "could not probe file: %v\n", err)
 			os.Exit(1)
 		}
-		if isHEVC(codec) {
-			fmt.Println("File is already H.265 — nothing to do.")
+		if isModernCodec(codec) {
+			fmt.Printf("File is already %s — nothing to do.\n", strings.ToUpper(codec))
 			return
 		}
 		if *skipConverted && alreadyConverted(*fileFlag) {
@@ -238,7 +262,7 @@ func main() {
 			} else {
 				fmt.Printf("Querying Plex at %s for video files >= %g GB...\n", *plexURL, *minSizeGB)
 			}
-			candidates, err = FindCandidatesFromPlex(*plexURL, *plexToken, minBytes, *plexInsecure, skipHEVC, skipConv, *plexLibrary)
+			candidates, err = FindCandidatesFromPlex(*plexURL, *plexToken, minBytes, *plexInsecure, skipHEVC, skipConv, *plexLibrary, *plexPathMap)
 		} else {
 			fmt.Printf("Scanning %s for video files >= %g GB...\n", *dir, *minSizeGB)
 			candidates, err = FindCandidates(*dir, minBytes, skipHEVC, skipConv)
@@ -248,6 +272,13 @@ func main() {
 			os.Exit(1)
 		}
 	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Size != candidates[j].Size {
+			return candidates[i].Size > candidates[j].Size
+		}
+		return candidates[i].Path < candidates[j].Path
+	})
 
 	if *report || *reportCSV != "" {
 		if err := writeReport(candidates, *report, *reportCSV); err != nil {
@@ -305,12 +336,14 @@ func main() {
 		return
 	}
 
-	fmt.Print("\nProceed with transcoding? [y/N] ")
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Scan()
-	if strings.ToLower(strings.TrimSpace(sc.Text())) != "y" {
-		fmt.Println("Aborted.")
-		return
+	if !*yes {
+		fmt.Print("\nProceed with transcoding? [y/N] ")
+		sc := bufio.NewScanner(os.Stdin)
+		sc.Scan()
+		if strings.ToLower(strings.TrimSpace(sc.Text())) != "y" {
+			fmt.Println("Aborted.")
+			return
+		}
 	}
 
 	pause := newPauseState()
@@ -350,7 +383,7 @@ func main() {
 	}
 	close(allCh)
 
-	moveCh := make(chan moveJob, total)
+	moveCh := make(chan moveJob, 1)
 	resultCh := make(chan jobResult, total)
 	var counter atomic.Int32
 	var encodeWg sync.WaitGroup
@@ -364,7 +397,9 @@ func main() {
 			default:
 			}
 
-			pause.waitIfPaused()
+			if !pause.waitIfPaused(stopCh) {
+				return
+			}
 
 			select {
 			case <-stopCh:
@@ -375,7 +410,7 @@ func main() {
 			n := int(counter.Add(1))
 			fmt.Printf("[%d/%d] Encoding: %s\n", n, total, c.Path)
 			start := time.Now()
-			tmpPath, err := EncodeAndVerify(c.Path, enc, *qp, *tempDir, c.Codec)
+			tmpPath, err := EncodeAndVerify(c.Path, enc, *qp, *tempDir, c.Codec, *minSavings)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[%d/%d] FAILED: %s: %v\n", n, total, c.Path, err)
 				resultCh <- jobResult{path: c.Path, originalSize: c.Size, codec: c.Codec, err: err}
@@ -460,7 +495,7 @@ func main() {
 
 	if *plexURL != "" && len(outputPaths) > 0 {
 		fmt.Println("\nRefreshing Plex library...")
-		if err := RefreshPlexDirs(*plexURL, *plexToken, *plexInsecure, outputPaths); err != nil {
+		if err := RefreshPlexDirs(*plexURL, *plexToken, *plexInsecure, outputPaths, *plexPathMap); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: plex refresh failed: %v\n", err)
 		}
 	}
@@ -508,8 +543,14 @@ func formatSize(bytes int64) string {
 		GB = 1024 * 1024 * 1024
 		MB = 1024 * 1024
 	)
-	if bytes >= GB {
-		return fmt.Sprintf("%.2f GB", float64(bytes)/float64(GB))
+	sign := ""
+	abs := float64(bytes)
+	if bytes < 0 {
+		sign = "-"
+		abs = -abs
 	}
-	return fmt.Sprintf("%.0f MB", float64(bytes)/float64(MB))
+	if abs >= GB {
+		return fmt.Sprintf("%s%.2f GB", sign, abs/float64(GB))
+	}
+	return fmt.Sprintf("%s%.0f MB", sign, abs/float64(MB))
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"io"
@@ -40,11 +41,89 @@ func TempPath(src, tempDir string) string {
 	return filepath.Join(dir, stem+".tmp.mkv")
 }
 
+type MediaProbe struct {
+	VideoCodec string
+	PixFmt     string
+	FieldOrder string
+	HasMovText bool
+}
+
+func probeMedia(path string) (MediaProbe, error) {
+	out, err := exec.Command("ffprobe",
+		"-v", "error",
+		"-show_entries", "stream=codec_type,codec_name,pix_fmt,field_order",
+		"-of", "json",
+		path,
+	).Output()
+	if err != nil {
+		return MediaProbe{}, err
+	}
+	return parseMediaProbe(out)
+}
+
+func parseMediaProbe(data []byte) (MediaProbe, error) {
+	var parsed struct {
+		Streams []struct {
+			CodecType  string `json:"codec_type"`
+			CodecName  string `json:"codec_name"`
+			PixFmt     string `json:"pix_fmt"`
+			FieldOrder string `json:"field_order"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return MediaProbe{}, err
+	}
+	var probe MediaProbe
+	seenVideo := false
+	for _, s := range parsed.Streams {
+		switch s.CodecType {
+		case "video":
+			if !seenVideo {
+				seenVideo = true
+				probe.VideoCodec = s.CodecName
+				probe.PixFmt = s.PixFmt
+				probe.FieldOrder = s.FieldOrder
+			}
+		case "subtitle":
+			sub := strings.ToLower(s.CodecName)
+			if sub == "mov_text" || sub == "tx3g" {
+				probe.HasMovText = true
+			}
+		}
+	}
+	return probe, nil
+}
+
+func is10Bit(pixFmt string) bool {
+	p := strings.ToLower(pixFmt)
+	for _, token := range []string{"p10", "010", "10le", "10be", "p12", "012", "12le", "12be", "gray10", "gray12", "y210", "y212"} {
+		if strings.Contains(p, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func isInterlaced(fieldOrder string) bool {
+	switch strings.ToLower(strings.TrimSpace(fieldOrder)) {
+	case "tt", "bb", "tb", "bt":
+		return true
+	}
+	return false
+}
+
 // EncodeAndVerify runs ffmpeg and verifies the output, returning the temp file path.
 // The caller is responsible for committing or cleaning up the temp file.
-func EncodeAndVerify(src string, enc EncoderConfig, qp int, tempDir string, srcCodec string) (tmpPath string, err error) {
-	if enc.Type == "vaapi" && !vaapiHWDecodeSupported(srcCodec) {
-		fmt.Printf("  [%s] no VAAPI hw decode — using libx265 software encode (~80 fps)\n", srcCodec)
+func EncodeAndVerify(src string, enc EncoderConfig, qp int, tempDir string, srcCodec string, minSavingsPct float64) (tmpPath string, err error) {
+	probe, probeErr := probeMedia(src)
+	if probeErr != nil {
+		return "", fmt.Errorf("probing source: %w", probeErr)
+	}
+	if probe.VideoCodec == "" {
+		probe.VideoCodec = srcCodec
+	}
+	if enc.Type == "vaapi" && !vaapiHWDecodeSupported(probe.VideoCodec) {
+		fmt.Printf("  [%s] no VAAPI hw decode — using libx265 software encode (~80 fps)\n", probe.VideoCodec)
 	}
 	tmp := TempPath(src, tempDir)
 	defer func() {
@@ -53,7 +132,7 @@ func EncodeAndVerify(src string, enc EncoderConfig, qp int, tempDir string, srcC
 		}
 	}()
 
-	args := encoderArgs(enc, src, tmp, qp, srcCodec)
+	args := encoderArgs(enc, src, tmp, qp, probe)
 	cmd := exec.Command("ffmpeg", args...)
 	cmd.Stderr = os.Stderr
 	// Own process group: terminal Ctrl+C sends SIGINT to the whole foreground
@@ -64,7 +143,7 @@ func EncodeAndVerify(src string, enc EncoderConfig, qp int, tempDir string, srcC
 		return "", fmt.Errorf("ffmpeg failed: %w", runErr)
 	}
 
-	if err = verifyOutput(src, tmp); err != nil {
+	if err = verifyOutput(src, tmp, minSavingsPct); err != nil {
 		return "", fmt.Errorf("verification failed: %w", err)
 	}
 
@@ -96,7 +175,20 @@ func CommitTemp(src, tmpPath string, replace bool) (savedBytes int64, err error)
 	return srcSize - dstSize, nil
 }
 
-func verifyOutput(src, dst string) error {
+func checkSizeSavings(srcSize, dstSize int64, minSavingsPct float64) error {
+	if dstSize >= srcSize {
+		return fmt.Errorf("output (%d bytes) is not smaller than source (%d bytes)", dstSize, srcSize)
+	}
+	if minSavingsPct > 0 && srcSize > 0 {
+		savingsPct := (float64(srcSize-dstSize) / float64(srcSize)) * 100
+		if savingsPct < minSavingsPct {
+			return fmt.Errorf("size reduction %.1f%% is below --min-savings threshold %.1f%%", savingsPct, minSavingsPct)
+		}
+	}
+	return nil
+}
+
+func verifyOutput(src, dst string, minSavingsPct float64) error {
 	dstCodec, err := getVideoCodec(dst)
 	if err != nil {
 		return fmt.Errorf("could not probe output: %w", err)
@@ -121,6 +213,18 @@ func verifyOutput(src, dst string) error {
 		return fmt.Errorf("duration mismatch: src=%.1fs dst=%.1fs", srcDur, dstDur)
 	}
 
+	srcSize, err := fileSize(src)
+	if err != nil {
+		return fmt.Errorf("could not stat source: %w", err)
+	}
+	dstSize, err := fileSize(dst)
+	if err != nil {
+		return fmt.Errorf("could not stat output: %w", err)
+	}
+	if err := checkSizeSavings(srcSize, dstSize, minSavingsPct); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -142,42 +246,67 @@ func getDuration(path string) (float64, error) {
 }
 
 // vaapiHWDecodeSupported returns true for codecs the AMD VCN block can
-// hardware-decode. Unsupported codecs fall back to software decode + hwupload.
+// hardware-decode. Unsupported codecs fall back to software decode + libx265.
 func vaapiHWDecodeSupported(codec string) bool {
-	switch codec {
+	switch strings.ToLower(codec) {
 	case "h264", "hevc", "vp9", "av1", "vp8":
 		return true
 	}
 	return false
 }
 
-func encoderArgs(enc EncoderConfig, src, dst string, qp int, srcCodec string) []string {
-	tail := []string{"-c:a", "copy", "-c:s", "copy", "-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-y", dst}
+func encoderArgs(enc EncoderConfig, src, dst string, qp int, probe MediaProbe) []string {
+	subCodec := "copy"
+	if probe.HasMovText {
+		// mov_text / tx3g from .mp4/.m4v cannot be stream-copied into Matroska (.mkv).
+		subCodec = "srt"
+	}
+	tail := []string{"-c:a", "copy", "-c:s", subCodec, "-map", "0:V", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-y", dst}
+	tenBit := is10Bit(probe.PixFmt)
+	interlaced := isInterlaced(probe.FieldOrder)
+
 	switch enc.Type {
 	case "nvenc":
-		return append([]string{
-			"-i", src,
-			"-c:v", "hevc_nvenc",
-			"-rc", "constqp",
-			"-qp", strconv.Itoa(qp),
-		}, tail...)
+		args := []string{"-i", src}
+		if interlaced {
+			args = append(args, "-vf", "yadif")
+		}
+		args = append(args, "-c:v", "hevc_nvenc")
+		if tenBit {
+			args = append(args, "-profile:v", "main10")
+		}
+		args = append(args, "-rc", "constqp", "-qp", strconv.Itoa(qp))
+		return append(args, tail...)
 	case "software":
-		return append([]string{
-			"-i", src,
-			"-c:v", "libx265",
-			"-crf", strconv.Itoa(qp),
-		}, tail...)
+		args := []string{"-i", src}
+		if interlaced {
+			args = append(args, "-vf", "yadif")
+		}
+		args = append(args, "-c:v", "libx265", "-crf", strconv.Itoa(qp))
+		return append(args, tail...)
 	default: // vaapi
-		if vaapiHWDecodeSupported(srcCodec) {
+		if vaapiHWDecodeSupported(probe.VideoCodec) {
 			// Zero-copy: GPU decode → GPU format conversion → GPU encode.
 			// scale_vaapi handles both 8-bit and 10-bit HDR on the GPU.
-			return append([]string{
+			vf := "scale_vaapi=format=nv12"
+			if tenBit {
+				vf = "scale_vaapi=format=p010"
+			}
+			if interlaced {
+				vf = "deinterlace_vaapi," + vf
+			}
+			args := []string{
 				"-hwaccel", "vaapi",
 				"-hwaccel_device", enc.Device,
 				"-hwaccel_output_format", "vaapi",
 				"-i", src,
-				"-vf", "scale_vaapi=format=nv12",
+				"-vf", vf,
 				"-c:v", "hevc_vaapi",
+			}
+			if tenBit {
+				args = append(args, "-profile:v", "main10")
+			}
+			args = append(args,
 				"-rc_mode", "CQP",
 				"-qp", strconv.Itoa(qp),
 				// Mesa's hevc_vaapi re-embeds source A53 closed-caption SEI
@@ -185,17 +314,22 @@ func encoderArgs(enc EncoderConfig, src, dst string, qp int, srcCodec string) []
 				// from ~400fps to ~0.7fps. CC tracks are already preserved as
 				// real subtitle streams, so drop a53_cc but keep HDR SEI.
 				"-sei", "hdr",
-			}, tail...)
+			)
+			return append(args, tail...)
 		}
 		// Fallback: libx265 software encode. AMD Mesa's hwupload/VPP path for
 		// software-decoded content is unusably slow (< 1 fps) on RDNA2; libx265
 		// at preset=fast runs ~80–120 fps on the CPU, which is dramatically better.
-		return append([]string{
-			"-i", src,
+		args := []string{"-i", src}
+		if interlaced {
+			args = append(args, "-vf", "yadif")
+		}
+		args = append(args,
 			"-c:v", "libx265",
 			"-preset", "fast",
 			"-crf", strconv.Itoa(qp),
-		}, tail...)
+		)
+		return append(args, tail...)
 	}
 }
 
@@ -236,7 +370,10 @@ func moveFile(src, dst string) error {
 		os.Remove(part)
 		return err
 	}
-	return os.Remove(src)
+	if err = os.Remove(src); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not remove temp file %s after move: %v\n", src, err)
+	}
+	return nil
 }
 
 func isCrossDevice(err error) bool {
