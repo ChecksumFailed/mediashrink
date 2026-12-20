@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -50,20 +51,96 @@ type MediaProbe struct {
 	HasMovText bool
 }
 
-// abortGracePeriod is how long ffmpeg's process group gets to exit after
-// SIGTERM on abort before it is SIGKILLed. Tests shorten it.
-var abortGracePeriod = 5 * time.Second
+// abortGracePeriod stores (in nanoseconds) how long ffmpeg's process group gets
+// to exit after SIGTERM on abort before it is SIGKILLed. Stored atomically so
+// tests can shorten it without racing concurrent EncodeAndVerify calls.
+var abortGracePeriod atomic.Int64
+
+func init() {
+	abortGracePeriod.Store(int64(5 * time.Second))
+}
+
+func getAbortGracePeriod() time.Duration {
+	return time.Duration(abortGracePeriod.Load())
+}
+
+// parseProcStat extracts the process state byte and process group ID from Linux
+// /proc/<pid>/stat contents, locating the last ')' so process names containing
+// whitespace or parentheses do not shift field indices.
+func parseProcStat(data []byte) (state byte, pgrp int, ok bool) {
+	s := string(data)
+	idx := strings.LastIndexByte(s, ')')
+	if idx < 0 || idx+1 >= len(s) {
+		return 0, 0, false
+	}
+	fields := strings.Fields(s[idx+1:])
+	if len(fields) < 3 || len(fields[0]) == 0 {
+		return 0, 0, false
+	}
+	pg, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return 0, 0, false
+	}
+	return fields[0][0], pg, true
+}
+
+// processGroupHasLiveMembers reports whether any live (non-zombie) process
+// still belongs to process group pgid. Bare kill(-pgid, 0) returns nil when
+// only un-reaped zombies remain in the group (e.g. under a non-reaping PID 1
+// in containers/sandboxes), so when kill(-pgid, 0) succeeds we confirm at
+// least one non-zombie member exists via /proc (Linux-only; an unreadable
+// /proc is treated as "assume live" so we never miss a live process).
+func processGroupHasLiveMembers(pgid int) bool {
+	if err := syscall.Kill(-pgid, 0); err != nil {
+		// ESRCH (group gone) or EPERM (pgid no longer ours): stop waiting/signaling.
+		return false
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return true
+	}
+	readable := 0
+	for _, e := range entries {
+		name := e.Name()
+		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", name, "stat"))
+		if err != nil {
+			continue
+		}
+		state, pgrp, ok := parseProcStat(data)
+		if !ok {
+			continue
+		}
+		readable++
+		if pgrp == pgid && state != 'Z' && state != 'X' {
+			return true
+		}
+	}
+	if readable == 0 {
+		// /proc was listed but no stat entry was readable; assume the group is live.
+		return true
+	}
+	return false
+}
+
+func ffprobeOutput(ctx context.Context, isolate bool, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "ffprobe", args...)
+	if isolate {
+		// Own process group so a terminal SIGINT cannot kill the probe.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	return cmd.Output()
+}
 
 func probeMedia(ctx context.Context, path string) (MediaProbe, error) {
-	cmd := exec.CommandContext(ctx, "ffprobe",
+	out, err := ffprobeOutput(ctx, true,
 		"-v", "error",
 		"-show_entries", "stream=codec_type,codec_name,pix_fmt,field_order",
 		"-of", "json",
 		path,
 	)
-	// Own process group so a terminal SIGINT cannot kill the probe.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	out, err := cmd.Output()
 	if err != nil {
 		return MediaProbe{}, err
 	}
@@ -164,7 +241,7 @@ func EncodeAndVerify(ctx context.Context, src string, enc EncoderConfig, qp int,
 	case <-ctx.Done():
 		// Check if leader already finished to avoid signaling a potentially reused PGID.
 		select {
-		case waitErr = <-waitCh:
+		case <-waitCh:
 			return "", fmt.Errorf("ffmpeg aborted: %w", ctx.Err())
 		default:
 		}
@@ -174,11 +251,11 @@ func EncodeAndVerify(ctx context.Context, src string, enc EncoderConfig, qp int,
 		// microsecond-scale window where PID reuse would be required to misdirect.
 		_ = syscall.Kill(-pgid, syscall.SIGTERM)
 
-		// Wait until the whole process group is gone or abortGracePeriod elapses.
-		deadline := time.Now().Add(abortGracePeriod)
+		// Wait until no live processes remain in the group or abortGracePeriod elapses.
+		deadline := time.Now().Add(getAbortGracePeriod())
 		groupGone := false
 		for time.Now().Before(deadline) {
-			if err := syscall.Kill(-pgid, 0); err != nil {
+			if !processGroupHasLiveMembers(pgid) {
 				groupGone = true
 				break
 			}
@@ -189,7 +266,7 @@ func EncodeAndVerify(ctx context.Context, src string, enc EncoderConfig, qp int,
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 			killDeadline := time.Now().Add(2 * time.Second)
 			for time.Now().Before(killDeadline) {
-				if err := syscall.Kill(-pgid, 0); err != nil {
+				if !processGroupHasLiveMembers(pgid) {
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -253,23 +330,6 @@ func checkSizeSavings(srcSize, dstSize int64, minSavingsPct float64) error {
 	return nil
 }
 
-func getVideoCodecIsolated(ctx context.Context, path string) (string, error) {
-	cmd := exec.CommandContext(ctx, "ffprobe",
-		"-v", "error",
-		"-select_streams", "v:0",
-		"-show_entries", "stream=codec_name",
-		"-of", "default=noprint_wrappers=1:nokey=1",
-		path,
-	)
-	// Own process group so a terminal SIGINT cannot kill the probe.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
 func verifyOutput(ctx context.Context, src, dst string, minSavingsPct float64) error {
 	dstCodec, err := getVideoCodecIsolated(ctx, dst)
 	if err != nil {
@@ -311,15 +371,12 @@ func verifyOutput(ctx context.Context, src, dst string, minSavingsPct float64) e
 }
 
 func getDuration(ctx context.Context, path string) (float64, error) {
-	cmd := exec.CommandContext(ctx, "ffprobe",
+	out, err := ffprobeOutput(ctx, true,
 		"-v", "error",
 		"-show_entries", "format=duration",
 		"-of", "default=noprint_wrappers=1:nokey=1",
 		path,
 	)
-	// Own process group so a terminal SIGINT cannot kill the probe.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	out, err := cmd.Output()
 	if err != nil {
 		return 0, err
 	}

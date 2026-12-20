@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -296,8 +297,8 @@ func waitFakeFFmpeg(t *testing.T, tmpPath, pidFile, childPidFile string) (leader
 	}
 }
 
-// assertProcessGone polls until kill(pid, 0) fails or state is zombie, allowing a moment for
-// orphaned children to be reaped by init.
+// assertProcessGone polls until kill(pid, 0) fails or state is zombie/dead,
+// allowing a moment for orphaned children to be reaped by init.
 func assertProcessGone(t *testing.T, pid int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -306,8 +307,7 @@ func assertProcessGone(t *testing.T, pid int) {
 			return
 		}
 		if data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid)); err == nil {
-			fields := strings.Fields(string(data))
-			if len(fields) >= 3 && fields[2] == "Z" {
+			if state, _, ok := parseProcStat(data); ok && (state == 'Z' || state == 'X') {
 				return
 			}
 		}
@@ -315,6 +315,88 @@ func assertProcessGone(t *testing.T, pid int) {
 			t.Fatalf("process %d still alive after abort", pid)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func setTestAbortGracePeriod(t *testing.T, d time.Duration) {
+	t.Helper()
+	prev := abortGracePeriod.Swap(int64(d))
+	t.Cleanup(func() {
+		abortGracePeriod.Store(prev)
+	})
+}
+
+func TestProcessGroupHasLiveMembersIgnoresZombies(t *testing.T) {
+	// A running process in its own process group is reported live.
+	live := exec.Command("/bin/sh", "-c", "exec sleep 30")
+	live.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := live.Start(); err != nil {
+		t.Fatal(err)
+	}
+	livePGID := live.Process.Pid
+	defer func() {
+		_ = syscall.Kill(-livePGID, syscall.SIGKILL)
+		_ = live.Wait()
+	}()
+	if !processGroupHasLiveMembers(livePGID) {
+		t.Fatalf("processGroupHasLiveMembers(%d) = false for a running process, want true", livePGID)
+	}
+	_ = syscall.Kill(-livePGID, syscall.SIGKILL)
+	_ = live.Wait()
+
+	// An exited process left un-reaped stays a zombie in its group: kill(-pgid, 0)
+	// still succeeds, but processGroupHasLiveMembers must treat the group as gone.
+	zombie := exec.Command("/bin/sh", "-c", "exit 0")
+	zombie.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := zombie.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer zombie.Wait()
+	zombiePGID := zombie.Process.Pid
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", zombiePGID))
+		if err == nil {
+			if state, _, ok := parseProcStat(data); ok && (state == 'Z' || state == 'X') {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("child %d did not become a zombie", zombiePGID)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(-zombiePGID, 0); err != nil {
+		t.Fatalf("precondition: kill(-%d, 0) = %v, want nil while a zombie remains in the group", zombiePGID, err)
+	}
+	if processGroupHasLiveMembers(zombiePGID) {
+		t.Errorf("processGroupHasLiveMembers(%d) = true with only a zombie in the group, want false", zombiePGID)
+	}
+}
+
+func TestParseProcStat(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		wantState byte
+		wantPgrp  int
+		wantOK    bool
+	}{
+		{"normal sleeping", "123 (sleep) S 1 123 123 0 -1", 'S', 123, true},
+		{"zombie child", "38 (sh) Z 1 37 37 0 -1", 'Z', 37, true},
+		{"comm with spaces", "42 (my worker proc) R 1 40 40 0 -1", 'R', 40, true},
+		{"comm with nested parens", "99 (a (b) c) Z 1 55 55 0 -1", 'Z', 55, true},
+		{"missing closing paren", "99 (broken S 1 55 55", 0, 0, false},
+		{"too few fields", "99 (sh) Z 1", 0, 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state, pgrp, ok := parseProcStat([]byte(tc.raw))
+			if ok != tc.wantOK || state != tc.wantState || pgrp != tc.wantPgrp {
+				t.Fatalf("parseProcStat(%q) = (%q, %d, %v), want (%q, %d, %v)",
+					tc.raw, state, pgrp, ok, tc.wantState, tc.wantPgrp, tc.wantOK)
+			}
+		})
 	}
 }
 
@@ -358,10 +440,14 @@ wait
 	// Wait for the fake ffmpeg to be running before cancelling.
 	leader, child := waitFakeFFmpeg(t, TempPath(src, ""), pidFile, childPidFile)
 
+	start := time.Now()
 	cancel()
 
 	select {
 	case err := <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("EncodeAndVerify took %v to abort on clean SIGTERM, want < 2s", elapsed)
+		}
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v, want wrapped context.Canceled", err)
 		}
@@ -392,17 +478,15 @@ trap '' TERM
 echo $$ > "$PIDFILE"
 for out; do :; done
 printf partial > "$out"
-sh -c 'trap "" TERM; sleep 30' &
-echo $! > "$CHILDPID"
+sh -c 'trap "" TERM; echo $$ > "$CHILDPID"; exec sleep 30' &
 wait
 `)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("PIDFILE", pidFile)
 	t.Setenv("CHILDPID", childPidFile)
 
-	saved := abortGracePeriod
-	abortGracePeriod = 300 * time.Millisecond
-	defer func() { abortGracePeriod = saved }()
+	grace := 300 * time.Millisecond
+	setTestAbortGracePeriod(t, grace)
 
 	src := filepath.Join(dir, "Movie.mkv")
 	if err := os.WriteFile(src, make([]byte, 2048), 0o644); err != nil {
@@ -420,11 +504,15 @@ wait
 
 	leader, child := waitFakeFFmpeg(t, TempPath(src, ""), pidFile, childPidFile)
 
-	cancel()
 	start := time.Now()
+	cancel()
 	select {
 	case err := <-done:
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		elapsed := time.Since(start)
+		if elapsed < grace {
+			t.Fatalf("EncodeAndVerify returned in %v (< grace %v); did not wait for SIGKILL escalation", elapsed, grace)
+		}
+		if elapsed > 2*time.Second {
 			t.Fatalf("EncodeAndVerify took %v to abort, want < 2s", elapsed)
 		}
 		if !errors.Is(err, context.Canceled) {
@@ -451,22 +539,22 @@ func TestEncodeAndVerifySigkillsChildWhenLeaderExitsOnSigterm(t *testing.T) {
 	pidFile := filepath.Join(dir, "ffmpeg.pid")
 	childPidFile := filepath.Join(dir, "child.pid")
 	// The leader exits on SIGTERM, but spawns a child that ignores SIGTERM.
-	// Escalation must still send SIGKILL to the process group after abortGracePeriod.
+	// The child writes CHILDPID only after installing the TERM trap so cancel()
+	// cannot race ahead of it; escalation must still SIGKILL the group after
+	// abortGracePeriod.
 	stubTool(t, binDir, "ffmpeg", `#!/bin/sh
 echo $$ > "$PIDFILE"
 for out; do :; done
 printf partial > "$out"
-sh -c 'trap "" TERM; sleep 30' &
-echo $! > "$CHILDPID"
+sh -c 'trap "" TERM; echo $$ > "$CHILDPID"; exec sleep 30' &
 wait
 `)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("PIDFILE", pidFile)
 	t.Setenv("CHILDPID", childPidFile)
 
-	saved := abortGracePeriod
-	abortGracePeriod = 300 * time.Millisecond
-	defer func() { abortGracePeriod = saved }()
+	grace := 300 * time.Millisecond
+	setTestAbortGracePeriod(t, grace)
 
 	src := filepath.Join(dir, "Movie.mkv")
 	if err := os.WriteFile(src, make([]byte, 2048), 0o644); err != nil {
@@ -484,11 +572,15 @@ wait
 
 	leader, child := waitFakeFFmpeg(t, TempPath(src, ""), pidFile, childPidFile)
 
-	cancel()
 	start := time.Now()
+	cancel()
 	select {
 	case err := <-done:
-		if elapsed := time.Since(start); elapsed > 2*time.Second {
+		elapsed := time.Since(start)
+		if elapsed < grace {
+			t.Fatalf("EncodeAndVerify returned in %v (< grace %v); did not wait for SIGKILL escalation", elapsed, grace)
+		}
+		if elapsed > 2*time.Second {
 			t.Fatalf("EncodeAndVerify took %v to abort, want < 2s", elapsed)
 		}
 		if !errors.Is(err, context.Canceled) {
