@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -82,14 +81,21 @@ func FindCandidates(root string, minBytes int64, skipHEVC, skipConverted bool) (
 }
 
 func getVideoCodec(ctx context.Context, path string) (string, error) {
-	cmd := exec.CommandContext(ctx, "ffprobe",
+	return getVideoCodecWithIsolation(ctx, path, false)
+}
+
+func getVideoCodecIsolated(ctx context.Context, path string) (string, error) {
+	return getVideoCodecWithIsolation(ctx, path, true)
+}
+
+func getVideoCodecWithIsolation(ctx context.Context, path string, isolate bool) (string, error) {
+	out, err := ffprobeOutput(ctx, isolate,
 		"-v", "error",
 		"-select_streams", "v:0",
 		"-show_entries", "stream=codec_name",
 		"-of", "default=noprint_wrappers=1:nokey=1",
 		path,
 	)
-	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
